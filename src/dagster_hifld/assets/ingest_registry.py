@@ -11,6 +11,7 @@ from dagster_hifld.assets.noaa import (
 )
 from dagster_hifld.assets.census_bureau import census_bureau_aiannh_areas
 from dagster_hifld.assets.census_blocks_2020 import census_blocks_2020_ingest_assets
+from dagster_hifld.assets.climate_risk_index import climate_risk_index_ingest_assets
 from dagster_hifld.assets.red_cross import red_cross_american_red_cross_divisions
 from dagster_hifld.assets.faa import faa_airspace_boundaries, faa_aviation_facilities
 from dagster_hifld.assets.bts import bts_amtrak_stations
@@ -29,4 +30,5 @@ hifld_ingest_assets = [
     bts_amtrak_stations,
     dhs_hifld_above_ground_lng_storage_facilities,
     usace_administrative_areas_usace_ienc,
+    *climate_risk_index_ingest_assets,
 ]

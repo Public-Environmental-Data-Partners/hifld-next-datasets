@@ -49,7 +49,8 @@ def _build_catalog_output_metadata(
 
 
 _SUPPORTED_BY_PAIR = {
-    (spec.dataset_slug, spec.file_slug): spec for spec in SUPPORTED_DATASET_FILES
+    (spec.collection, spec.dataset_slug, spec.file_slug): spec
+    for spec in SUPPORTED_DATASET_FILES
 }
 
 
@@ -65,7 +66,13 @@ def publish_catalog(context, staging_storage: StagingStorageResource) -> Output[
     )
     dataset_slug, file_slug, version = identity.dataset_slug, identity.file_slug, identity.version
     snapshot_source_metadata(staging_storage, dataset_slug, file_slug, version)
-    spec = _SUPPORTED_BY_PAIR.get((dataset_slug, file_slug))
+    spec = _SUPPORTED_BY_PAIR.get(
+        (
+            identity.collection if identity.collection_qualified else None,
+            dataset_slug,
+            file_slug,
+        )
+    )
     description = (
         spec.description if spec else f"Staged dataset file {dataset_slug}/{file_slug}."
     )
