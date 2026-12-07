@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from dagster_hifld.resources import PublishedStorageResource, StagingStorageResource
 
 SEMVER_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+TIMESTAMP_VERSION_RE = re.compile(r"^v\d{8}T\d{6}Z$")
 SOURCE_FORMAT_DIRS = CANONICAL_SOURCE_FORMAT_DIRS
 PUBLISH_PARTITION_NAME = "publish_dataset_file_version"
 PUBLISH_PARTITIONS = DynamicPartitionsDefinition(name=PUBLISH_PARTITION_NAME)
