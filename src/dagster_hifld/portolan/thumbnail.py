@@ -32,6 +32,7 @@ Project = Callable[[float, float], tuple[float, float]]
 def render_geoparquet_thumbnail(
     version_dir: Path,
     geometry_column: str,
+    paths: list[Path] | None = None,
 ) -> bytes | None:
     """Return a PNG sampled from GeoParquet geometry, or ``None`` when empty.
 
@@ -40,7 +41,8 @@ def render_geoparquet_thumbnail(
     this keeps publication practical for multi-million-feature datasets.
     """
     geometries: list[BaseGeometry] = []
-    paths = sorted((version_dir / "geoparquet").rglob("*.parquet"))
+    if paths is None:
+        paths = sorted((version_dir / "geoparquet").rglob("*.parquet"))
     for path in paths:
         parquet = pa_parquet.ParquetFile(path)
         for batch in parquet.iter_batches(
