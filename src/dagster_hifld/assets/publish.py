@@ -1669,6 +1669,6 @@ publish_assets = [
     publish_shapefile_zip,
 ]
 
-from dagster_hifld.assets.portolan import publish_portolan_catalog
+from dagster_hifld.assets.portolan import publish_portolan_catalog, unpublish_portolan_catalog
 
-publish_assets.append(publish_portolan_catalog)
+publish_assets.extend([publish_portolan_catalog, unpublish_portolan_catalog])

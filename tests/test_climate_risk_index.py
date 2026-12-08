@@ -15,7 +15,12 @@ from shapely.geometry import Polygon
 
 from dagster_hifld.assets import climate_risk_index as cri
 from dagster_hifld.assets import publish as publish_module
-from dagster_hifld.assets.portolan import publish_portolan_catalog
+from dagster_hifld import mirrored_versions
+from dagster_hifld.assets.portolan import (
+    PortolanUnpublishConfig,
+    publish_portolan_catalog,
+    unpublish_portolan_catalog,
+)
 from dagster_hifld.assets.supported_assets import SUPPORTED_COLLECTION_DATASET_FILE_PAIRS
 from dagster_hifld.catalog import summarize_staged_catalog, write_catalog_metadata
 from dagster_hifld.definitions import (
@@ -29,7 +34,11 @@ from dagster_hifld.mirrored_versions import (
     MIRROR_MANIFEST_PATH,
     UPSTREAM_STATUS_PATH,
 )
-from dagster_hifld.partitions import PUBLISH_PARTITION_NAME, parse_publish_partition_identity
+from dagster_hifld.partitions import (
+    PUBLISH_PARTITION_NAME,
+    PUBLISH_PARTITIONS,
+    parse_publish_partition_identity,
+)
 from dagster_hifld.portolan import workflow as portolan_workflow
 from dagster_hifld.source_manifest import load_resolved_source_manifest, snapshot_source_metadata
 from dagster_hifld.resources import (
@@ -159,10 +168,61 @@ class FriFixture:
             f"_releases/{OUTPUT_VERSION}.json",
             {"publishable": False, "status": "review", "files": {f"{FRI}/fri/counties/{OUTPUT_VERSION}/collection.json": {}}},
         )
+        fixture.build_split_layout()
         return fixture
 
+    def build_split_layout(self) -> None:
+        """New raw/prepared paths FRI adds under the already released version IDs."""
+        fbfm40 = f"{FRI}/landfire/fbfm40/{CLIMATE_VERSION}"
+        self.catalog("landfire", "fbfm40", [CLIMATE_VERSION], CLIMATE_VERSION)
+        self.write(f"{fbfm40}/collection.json", {"title": "LANDFIRE FBFM40", "description": "LANDFIRE FBFM40 fuel model tiles.", "fri:publication_status": "candidate"})
+        self.write(f"{fbfm40}/geotiff/tile.tiff", _geotiff_bytes())
+        histograms = f"{FRI}/loca2/prepared-histograms/{CLIMATE_VERSION}"
+        self.catalog("loca2", "prepared-histograms", [CLIMATE_VERSION], CLIMATE_VERSION)
+        self.write(f"{histograms}/collection.json", {"title": "LOCA2 histograms"})
+        store = f"{histograms}/zarr/loca2_ssp245_MID.zarr"
+        self.write(
+            f"{store}/.zmetadata",
+            {
+                "metadata": {
+                    ".zgroup": {"zarr_format": 2},
+                    "tasmin/.zarray": {"shape": [2, 4], "dtype": "<f4", "chunks": [1, 4]},
+                    "tasmin/.zattrs": {"_ARRAY_DIMENSIONS": ["bin", "cell"]},
+                }
+            },
+        )
+        self.write(f"{store}/.zgroup", {"zarr_format": 2})
+        self.write(f"{store}/tasmin/.zarray", {"shape": [2, 4]})
+        for chunk in ("0.0", "1.0"):
+            self.write(f"{store}/tasmin/{chunk}", b"chunk" + chunk.encode())
+        tracts = f"{FRI}/fri/tracts/{OUTPUT_VERSION}"
+        self.catalog("fri", "tracts", [OUTPUT_VERSION], OUTPUT_VERSION)
+        self.write(f"{tracts}/collection.json", {"title": "Future Risk Index - tracts"})
+        self.write(f"{tracts}/preview/tracts.json", {"type": "FeatureCollection"})
+        for field in ("DRGT_EALR", "WFIR_EALR"):
+            self.write(f"{tracts}/preview/fields/{field}.json", {"field": field})
+        for county in ("01001", "01003", "01005"):
+            self.write(f"{tracts}/preview/profiles/{county}.json", {"county": county})
+        inputs = f"{FRI}/fri/model-inputs/{OUTPUT_VERSION}"
+        self.catalog("fri", "model-inputs", [OUTPUT_VERSION], OUTPUT_VERSION)
+        self.write(f"{inputs}/collection.json", {"title": "Future Risk Index model inputs"})
+        for level in ("counties", "tracts"):
+            self.write(f"{inputs}/{level}/area_ids.json", {"level": level})
+            self.write(f"{inputs}/{level}/loca2_weights.npz", b"npz" + level.encode())
+        self.write(f"{inputs}/counties/fuel_shares.csv", "geoid,share\n01001,0.5\n")
+        self.write(
+            f"_releases/{CLIMATE_VERSION}-split-layout.json",
+            {
+                "publishable": True,
+                "files": {
+                    f"{fbfm40}/collection.json": {},
+                    f"{histograms}/collection.json": {},
+                },
+            },
+        )
 
-class ClimateRiskIndexTests(unittest.TestCase):
+
+class _CriTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -218,6 +278,8 @@ class ClimateRiskIndexTests(unittest.TestCase):
         )
         return request, record
 
+
+class ClimateRiskIndexTests(_CriTestCase):
     def test_latest_version_link_is_the_default_and_explicit_versions_must_be_listed(self):
         self.assertEqual(
             cri.resolve_fri_version(self.fri.source, "fri", "counties"),
@@ -324,7 +386,7 @@ class ClimateRiskIndexTests(unittest.TestCase):
     def test_ingest_assets_and_partitions_are_collection_qualified(self):
         keys = [next(iter(asset_def.keys)) for asset_def in cri.climate_risk_index_ingest_assets]
         self.assertIn(AssetKey(["ingest", COLLECTION, "fri", "counties"]), keys)
-        self.assertIn(AssetKey(["ingest", COLLECTION, "landfire", "landfire"]), keys)
+        self.assertIn(AssetKey(["ingest", COLLECTION, "landfire", "fbfm40"]), keys)
         self.assertEqual(len(keys), len(cri.FRI_DATASET_FILES))
         self.assertIn((COLLECTION, "nri", "tracts"), SUPPORTED_COLLECTION_DATASET_FILE_PAIRS)
         identity = parse_publish_partition_identity(self.mirror()["partition_key"])
@@ -623,6 +685,277 @@ class ClimateRiskIndexTests(unittest.TestCase):
         _request, census = self.portolan_record("census-boundaries", "counties", OUTPUT_VERSION)
         self.assertEqual(census.geometry_column, "geometry")
         self.assertIsNotNone(census.crs84_bbox)
+
+    def test_split_layout_pairs_and_storage_modes(self):
+        modes = {(dataset, file): mode for dataset, file, mode, _ in cri.FRI_DATASET_FILES}
+        raw = cri.FRI_RAW_FILE_SLUGS
+        self.assertEqual(
+            modes,
+            {
+                ("fri", "counties"): cri.COPIED,
+                ("fri", "tracts"): cri.COPIED,
+                ("fri", "model-inputs"): cri.COPIED,
+                ("nri", "counties"): cri.COPIED,
+                ("nri", "tracts"): cri.COPIED,
+                ("census-boundaries", "counties"): cri.COPIED,
+                ("census-boundaries", "tracts"): cri.COPIED,
+                ("loca2", raw["loca2"]): cri.REFERENCED,
+                ("loca2", "prepared-histograms"): cri.COPIED,
+                ("nex-gddp-cmip6", raw["nex-gddp-cmip6"]): cri.REFERENCED,
+                ("nex-gddp-cmip6", "prepared-monthly-means"): cri.COPIED,
+                ("nex-gddp-fwi", raw["nex-gddp-fwi"]): cri.REFERENCED,
+                ("nex-gddp-fwi", "prepared-annual"): cri.COPIED,
+                ("landfire", "fbfm40"): cri.COPIED,
+            },
+        )
+        self.assertEqual(
+            raw, {"loca2": "raw-daily", "nex-gddp-cmip6": "raw-daily", "nex-gddp-fwi": "raw-annual"}
+        )
+        for pair in cri.RETIRED_FRI_DATASET_FILES:
+            self.assertNotIn(pair, modes)
+            self.assertNotIn((COLLECTION, *pair), SUPPORTED_COLLECTION_DATASET_FILE_PAIRS)
+        keys = {next(iter(asset_def.keys)) for asset_def in cri.climate_risk_index_ingest_assets}
+        self.assertEqual(keys, {AssetKey(["ingest", COLLECTION, *pair]) for pair in modes})
+
+    def test_supplementary_release_manifest_releases_split_layout_paths(self):
+        self.mirror("landfire", "fbfm40")
+        status = json.loads((self.staged("landfire", "fbfm40", CLIMATE_VERSION) / UPSTREAM_STATUS_PATH).read_text())
+        self.assertTrue(status["publishable"])
+        self.assertTrue(status["release_manifest_uri"].endswith(f"_releases/{CLIMATE_VERSION}-split-layout.json"))
+        self.mirror("landfire", "landfire")
+        status = json.loads((self.staged("landfire", "landfire", CLIMATE_VERSION) / UPSTREAM_STATUS_PATH).read_text())
+        self.assertTrue(status["publishable"])
+        self.assertTrue(status["release_manifest_uri"].endswith(f"_releases/{CLIMATE_VERSION}.json"))
+        manifest = json.loads((self.staged("landfire", "landfire", CLIMATE_VERSION) / MIRROR_MANIFEST_PATH).read_text())
+        self.assertEqual(next(item for item in manifest["objects"] if item["path"] == "geotiff/tile.tiff")["sha256"], "ab" * 32)
+        self.mirror("fri", "model-inputs")
+        status = json.loads((self.staged("fri", "model-inputs", OUTPUT_VERSION) / UPSTREAM_STATUS_PATH).read_text())
+        self.assertFalse(status["publishable"])
+        self.assertFalse(status["version_in_release"])
+        self.assertTrue(status["release_manifest_uri"].endswith(f"_releases/{OUTPUT_VERSION}.json"))
+
+    def test_copied_prepared_zarr_publishes_one_hifld_asset_per_store(self):
+        result = self.mirror("loca2", "prepared-histograms")
+        self.assertEqual(result["referenced_count"], 0)
+        self.catalog_and_promote("loca2", "prepared-histograms", CLIMATE_VERSION)
+        published_store = (
+            self.tmp / "published" / COLLECTION / "loca2/prepared-histograms" / CLIMATE_VERSION
+            / "zarr/loca2_ssp245_MID.zarr"
+        )
+        self.assertTrue((published_store / ".zmetadata").is_file())
+        store_bytes = sum(path.stat().st_size for path in published_store.rglob("*") if path.is_file())
+
+        _request, record = self.portolan_record("loca2", "prepared-histograms", CLIMATE_VERSION)
+
+        zarr_assets = [asset for asset in record.assets if asset.format_key == "zarr"]
+        self.assertEqual(len(zarr_assets), 1)
+        store = zarr_assets[0]
+        self.assertEqual(store.relative_path, "zarr/loca2_ssp245_MID.zarr")
+        self.assertEqual(store.media_type, "application/vnd+zarr")
+        self.assertEqual(store.storage_slug, "gcp-test-published")
+        self.assertEqual(store.size_bytes, store_bytes)
+        self.assertIsNone(store.sha256)
+        self.assertEqual(
+            store.href,
+            "https://storage.googleapis.com/hifld-test-published/"
+            f"{COLLECTION}/loca2/prepared-histograms/{CLIMATE_VERSION}/zarr/loca2_ssp245_MID.zarr/",
+        )
+        self.assertFalse(any("/tasmin/" in (asset.relative_path or "") for asset in record.assets))
+
+    def test_fanned_out_preview_directories_are_one_asset_each(self):
+        self.mirror("fri", "tracts")
+        self.catalog_and_promote("fri", "tracts", OUTPUT_VERSION)
+
+        _request, record = self.portolan_record("fri", "tracts", OUTPUT_VERSION)
+
+        preview = {asset.relative_path: asset for asset in record.assets if asset.format_key == "preview"}
+        self.assertEqual(sorted(preview), ["preview/fields", "preview/profiles", "preview/tracts.json"])
+        profiles = preview["preview/profiles"]
+        self.assertEqual(profiles.media_type, "application/json")
+        self.assertTrue(profiles.href.endswith(f"/fri/tracts/{OUTPUT_VERSION}/preview/profiles/"))
+        source_dir = self.tmp / "fri-bucket" / FRI / "fri" / "tracts" / OUTPUT_VERSION / "preview/profiles"
+        self.assertEqual(profiles.size_bytes, sum(path.stat().st_size for path in source_dir.iterdir()))
+        self.assertIsNotNone(preview["preview/tracts.json"].sha256)
+        self.assertEqual(len({asset.key for asset in record.assets}), len(record.assets))
+
+    def test_grouping_applies_to_referenced_preview_directories(self):
+        self.assertEqual(mirrored_versions.asset_group_path("preview/profiles/01001.json"), "preview/profiles")
+        self.assertEqual(mirrored_versions.asset_group_path("zarr/a.zarr/tas/0.0"), "zarr/a.zarr")
+        self.assertEqual(mirrored_versions.asset_group_path("preview/a.zarr/.zmetadata"), "preview/a.zarr")
+        self.assertIsNone(mirrored_versions.asset_group_path("preview/tracts.json"))
+        self.assertIsNone(mirrored_versions.asset_group_path("netcdf/tas.nc"))
+        self.assertIsNone(mirrored_versions.asset_group_path("prepared/area_ids.json"))
+
+    def test_model_inputs_keep_county_and_tract_sub_paths(self):
+        result = self.mirror("fri", "model-inputs")
+        self.assertEqual(result["referenced_count"], 0)
+        version_dir = self.staged("fri", "model-inputs", OUTPUT_VERSION)
+        for relative in ("counties/area_ids.json", "tracts/area_ids.json", "counties/fuel_shares.csv"):
+            self.assertTrue((version_dir / relative).is_file(), relative)
+        self.catalog_and_promote("fri", "model-inputs", OUTPUT_VERSION)
+        _request, record = self.portolan_record("fri", "model-inputs", OUTPUT_VERSION)
+        self.assertIn("tracts/loca2_weights.npz", {asset.relative_path for asset in record.assets})
+
+
+class PortolanUnpublishTests(_CriTestCase):
+    """Retire a published pair without touching data, as the split cutover does."""
+
+    PUBLIC_ROOT = "https://storage.googleapis.com/hifld-test-published"
+
+    def publish(self, dataset, file, version=None, *, use_release_pointer=True):
+        version = version or (CLIMATE_VERSION if dataset == "landfire" else OUTPUT_VERSION)
+        if not self.staged(dataset, file, version).exists():
+            self.mirror(dataset, file, version)
+            self.catalog_and_promote(dataset, file, version)
+        request, record = self.portolan_record(dataset, file, version)
+        return portolan_workflow._publish_catalog(
+            (record,), request, self.published, use_release_pointer=use_release_pointer
+        )
+
+    def unpublish(self, dataset, file, version, **kwargs):
+        return portolan_workflow.unpublish_portolan_version(
+            COLLECTION, dataset, file, version, public_root=self.PUBLIC_ROOT,
+            published=self.published, **kwargs,
+        )
+
+    def pointer(self) -> dict:
+        return json.loads((self.tmp / "published" / "_catalog/current.json").read_text())
+
+    def release_root(self) -> Path:
+        return self.tmp / "published" / "releases" / self.pointer()["generation"]
+
+    def sqlite_rows(self, query: str) -> list:
+        import sqlite3
+
+        with sqlite3.connect(self.tmp / "published" / self.pointer()["catalog_key"]) as connection:
+            return connection.execute(query).fetchall()
+
+    def child_hrefs(self, document: Path) -> list[str]:
+        return [link["href"] for link in json.loads(document.read_text())["links"] if link["rel"] == "child"]
+
+    def data_files(self) -> dict[str, bytes]:
+        root = self.tmp / "published" / COLLECTION
+        return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    def test_unpublishing_the_last_version_drops_the_file_but_keeps_the_dataset_and_data(self):
+        self.publish("landfire", "landfire")
+        old_generation = self.publish("landfire", "fbfm40")
+        data_before = self.data_files()
+        old_release = self.release_root()
+        old_release_files = {path: path.read_bytes() for path in old_release.rglob("*") if path.is_file()}
+
+        result = self.unpublish("landfire", "landfire", CLIMATE_VERSION)
+
+        self.assertEqual(result["removed"], {"version": True, "file": True, "dataset": False, "collection": False})
+        new_generation = self.pointer()["generation"]
+        self.assertNotEqual(new_generation, old_generation)
+        self.assertEqual(result["catalog_generation"], new_generation)
+        release = self.release_root()
+        dataset_catalog = release / COLLECTION / "landfire/catalog.json"
+        hrefs = self.child_hrefs(dataset_catalog)
+        self.assertEqual(hrefs, [f"{self.PUBLIC_ROOT}/releases/{new_generation}/{COLLECTION}/landfire/fbfm40/catalog.json"])
+        self.assertFalse((release / COLLECTION / "landfire/landfire").exists())
+        self.assertTrue((release / COLLECTION / "landfire/fbfm40" / CLIMATE_VERSION / "collection.json").is_file())
+        self.assertEqual(
+            self.sqlite_rows("SELECT file_path FROM files WHERE file_path LIKE '%/landfire/%'"),
+            [(f"{COLLECTION}/landfire/fbfm40",)],
+        )
+        self.assertEqual(self.sqlite_rows("SELECT count(*) FROM versions WHERE file_path LIKE '%landfire/landfire'"), [(0,)])
+        self.assertEqual(self.sqlite_rows("SELECT count(*) FROM asset_objects WHERE asset_path LIKE '%landfire/landfire/%'"), [(0,)])
+        self.assertEqual(self.sqlite_rows("SELECT count(*) FROM file_fts WHERE file_path LIKE '%landfire/landfire'"), [(0,)])
+        self.assertEqual(self.sqlite_rows("SELECT catalog_generation FROM catalog_metadata"), [(new_generation,)])
+        for document in release.rglob("*.json"):
+            self.assertNotIn(f"releases/{old_generation}/", document.read_text(), document)
+        self.assertEqual(self.data_files(), data_before)
+        self.assertEqual({path: path.read_bytes() for path in old_release.rglob("*") if path.is_file()}, old_release_files)
+
+        with self.assertRaises(LookupError):
+            self.unpublish("landfire", "landfire", CLIMATE_VERSION)
+        self.assertEqual(self.pointer()["generation"], new_generation)
+
+        portolan_workflow.rollback_portolan_release(old_generation, published=self.published)
+        self.assertEqual(self.pointer()["generation"], old_generation)
+
+    def test_unpublishing_one_of_several_versions_moves_latest(self):
+        with patch.dict(os.environ, {ALLOW_UNPUBLISHABLE_ENV: "1"}):
+            self.publish("fri", "counties", OLD_OUTPUT_VERSION)
+            self.publish("fri", "counties", OUTPUT_VERSION)
+
+        result = self.unpublish("fri", "counties", OUTPUT_VERSION)
+
+        self.assertEqual(result["removed"]["file"], False)
+        file_catalog = json.loads((self.release_root() / COLLECTION / "fri/counties/catalog.json").read_text())
+        links = {link["rel"]: link for link in file_catalog["links"] if link["rel"] in {"child", "latest-version"}}
+        self.assertTrue(links["child"]["href"].endswith(f"/{OLD_OUTPUT_VERSION}/collection.json"))
+        self.assertEqual(links["latest-version"]["title"], OLD_OUTPUT_VERSION)
+        self.assertEqual(
+            self.sqlite_rows("SELECT version_label, is_latest FROM versions WHERE file_path LIKE '%fri/counties'"),
+            [(OLD_OUTPUT_VERSION, 1)],
+        )
+        self.assertEqual(self.sqlite_rows("SELECT latest_version FROM files WHERE file_path LIKE '%fri/counties'"), [(OLD_OUTPUT_VERSION,)])
+
+    def test_unpublishing_a_whole_dataset_drops_its_navigation(self):
+        self.publish("landfire", "landfire")
+        self.publish("nri", "counties")
+
+        result = self.unpublish("landfire", "landfire", CLIMATE_VERSION)
+
+        self.assertTrue(result["removed"]["dataset"])
+        hrefs = self.child_hrefs(self.release_root() / COLLECTION / "catalog.json")
+        self.assertEqual([href.rsplit(f"{COLLECTION}/", 1)[1] for href in hrefs], ["nri/catalog.json"])
+        self.assertEqual(self.sqlite_rows("SELECT dataset_path FROM datasets"), [(f"{COLLECTION}/nri",)])
+
+    def test_without_release_pointer_only_parent_catalogs_and_sqlite_change(self):
+        self.publish("landfire", "landfire", use_release_pointer=False)
+        self.publish("landfire", "fbfm40", use_release_pointer=False)
+        root = self.tmp / "published"
+        version_document = root / COLLECTION / "landfire/landfire" / CLIMATE_VERSION / "collection.json"
+        version_bytes = version_document.read_bytes()
+
+        self.unpublish("landfire", "landfire", CLIMATE_VERSION, use_release_pointer=False)
+
+        self.assertEqual(version_document.read_bytes(), version_bytes)
+        hrefs = self.child_hrefs(root / COLLECTION / "landfire/catalog.json")
+        self.assertEqual(hrefs, [f"{self.PUBLIC_ROOT}/{COLLECTION}/landfire/fbfm40/catalog.json"])
+        import sqlite3
+
+        with sqlite3.connect(root / "_catalog/catalog.sqlite") as connection:
+            files = connection.execute("SELECT file_path FROM files").fetchall()
+        self.assertEqual(files, [(f"{COLLECTION}/landfire/fbfm40",)])
+        self.assertFalse((root / "_catalog/current.json").exists())
+
+    def test_unpublish_asset_requires_confirmation_and_is_partition_scoped(self):
+        self.publish("landfire", "landfire")
+        partition = f"{COLLECTION}/landfire/landfire/{CLIMATE_VERSION}"
+        context = SimpleNamespace(partition_key=partition)
+        compute = unpublish_portolan_catalog.node_def.compute_fn.decorated_fn
+        self.assertIs(unpublish_portolan_catalog.partitions_def, PUBLISH_PARTITIONS)
+        with patch.dict(os.environ, {"HIFLD_PORTOLAN_ENABLED": "0"}), self.assertRaisesRegex(RuntimeError, "disabled"):
+            compute(context, PortolanUnpublishConfig(confirm_partition=partition), self.published)
+        with patch.dict(os.environ, {"HIFLD_PORTOLAN_ENABLED": "1"}), self.assertRaisesRegex(ValueError, "refusing"):
+            compute(context, PortolanUnpublishConfig(confirm_partition=f"{COLLECTION}/landfire/fbfm40/{CLIMATE_VERSION}"), self.published)
+        generation = self.pointer()["generation"]
+        with patch.dict(
+            os.environ,
+            {"HIFLD_PORTOLAN_ENABLED": "1", "HIFLD_PORTOLAN_PUBLIC_ROOT": self.PUBLIC_ROOT},
+        ):
+            output = compute(context, PortolanUnpublishConfig(confirm_partition=partition), self.published)
+        self.assertNotEqual(self.pointer()["generation"], generation)
+        self.assertEqual(output.value["version_path"], partition)
+        self.assertTrue(output.metadata["removed_collection"].value)
+
+    def test_cli_unpublish_uses_the_partition_key(self):
+        from dagster_hifld.portolan import cli
+
+        with patch.object(cli, "unpublish_portolan_partition", return_value={
+            "catalog_generation": "g2", "removed": {"version": True, "file": True, "dataset": False, "collection": False},
+        }) as unpublish, patch("sys.argv", ["cli", "unpublish", "--partition", "climate-risk-index/loca2/loca2/v1"]), \
+                patch("builtins.print") as printed:
+            cli.main()
+        unpublish.assert_called_once_with("climate-risk-index/loca2/loca2/v1")
+        printed.assert_called_once_with("generation=g2 unpublished=version,file")
+        with patch("sys.argv", ["cli", "unpublish"]), patch("sys.stderr"), self.assertRaises(SystemExit):
+            cli.main()
 
 
 if __name__ == "__main__":

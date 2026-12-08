@@ -347,6 +347,100 @@ def update_catalog_sqlite(
     return generation
 
 
+def remove_catalog_version(
+    destination: Path,
+    version_path: str,
+    *,
+    catalog_generation: str | None = None,
+) -> dict[str, bool]:
+    """Remove one version, then its file and dataset if they are left empty.
+
+    Returns which levels were removed. Raises LookupError when the version is
+    not in the catalog. Only the SQLite projection changes; no object is
+    deleted from storage.
+    """
+    generation = catalog_generation or str(uuid4())
+    connection = sqlite3.connect(destination)
+    try:
+        if (
+            connection.execute("PRAGMA application_id").fetchone()[0]
+            != CATALOG_APPLICATION_ID
+            or connection.execute("PRAGMA user_version").fetchone()[0]
+            != CATALOG_SCHEMA_VERSION
+        ):
+            raise ValueError("Existing catalog has an unsupported identity or schema.")
+        with connection:
+            row = connection.execute(
+                "SELECT versions.file_path, files.dataset_path, datasets.collection_path "
+                "FROM versions JOIN files USING (file_path) "
+                "JOIN datasets USING (dataset_path) WHERE version_path = ?",
+                (version_path,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"Version is not in the catalog: {version_path}")
+            file_path, dataset_path, collection_path = row
+            _delete_version_projection(connection, version_path)
+            labels = [
+                label
+                for (label,) in connection.execute(
+                    "SELECT version_label FROM versions WHERE file_path = ?", (file_path,)
+                )
+            ]
+            removed = {"version": True, "file": not labels, "dataset": False, "collection": False}
+            if labels:
+                latest = max(labels, key=version_sort_key)
+                connection.execute(
+                    "UPDATE versions SET is_latest = (version_label = ?) WHERE file_path = ?",
+                    (latest, file_path),
+                )
+                connection.execute(
+                    "UPDATE files SET latest_version = ? WHERE file_path = ?",
+                    (latest, file_path),
+                )
+            else:
+                connection.execute("DELETE FROM tags WHERE entity_path = ?", (file_path,))
+                connection.execute("DELETE FROM file_fts WHERE file_path = ?", (file_path,))
+                connection.execute("DELETE FROM files WHERE file_path = ?", (file_path,))
+                if not connection.execute(
+                    "SELECT 1 FROM files WHERE dataset_path = ?", (dataset_path,)
+                ).fetchone():
+                    removed["dataset"] = True
+                    connection.execute(
+                        "DELETE FROM tags WHERE entity_path = ?", (dataset_path,)
+                    )
+                    connection.execute(
+                        "DELETE FROM dataset_fts WHERE dataset_path = ?", (dataset_path,)
+                    )
+                    connection.execute(
+                        "DELETE FROM datasets WHERE dataset_path = ?", (dataset_path,)
+                    )
+                    if not connection.execute(
+                        "SELECT 1 FROM datasets WHERE collection_path = ?",
+                        (collection_path,),
+                    ).fetchone():
+                        removed["collection"] = True
+                        connection.execute(
+                            "DELETE FROM collections WHERE collection_path = ?",
+                            (collection_path,),
+                        )
+            connection.execute(
+                "DELETE FROM formats WHERE format_key NOT IN "
+                "(SELECT DISTINCT format_key FROM assets)"
+            )
+            connection.execute(
+                "UPDATE catalog_metadata SET catalog_generation = ?, created_at = ? "
+                "WHERE singleton = 1",
+                (generation, _now()),
+            )
+        failures = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if failures:
+            raise ValueError(f"Catalog foreign-key validation failed: {failures}")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+    return removed
+
+
 def _delete_version_projection(
     connection: sqlite3.Connection, version_path: str
 ) -> None:
