@@ -1039,6 +1039,13 @@ def _prepare_portolan_record(
     description_value = source_dictionary.get(
         "description", source_manifest.get("description")
     )
+    if is_mirrored_version(
+        staging_storage, request.dataset_slug, request.file_slug, request.version
+    ):
+        title_value = _source_text(file_manifest, "title") or title_value
+        description_value = (
+            _source_text(file_manifest, "description") or description_value
+        )
     provider_value = source_dictionary.get(
         "publisher", source_manifest.get("publisher")
     )
