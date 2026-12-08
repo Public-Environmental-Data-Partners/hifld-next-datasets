@@ -67,6 +67,12 @@ This is separate from the Agno `find-dataset-sources` CLI. It implements a **thr
 - Adding a new **simple** dataset: add the pair to `_DATASET_FILE_PAIRS_BASE` in `partitions.py`, add ingest + catalog + publish wiring (and checks if desired), matching existing agency modules.
 - Adding a **large** dataset with many file slugs: add `*_DATASET_FILE_PAIRS` (or equivalent) in that dataset’s module (see census blocks), then extend `DATASET_FILE_PAIRS` in `partitions.py` with `*THAT_LIST` only—keep the long tables out of `partitions.py`.
 
+#### Mirrored collections (Climate Risk Index)
+
+- `assets/climate_risk_index.py` mirrors Future Risk Index versions verbatim into the `climate-risk-index` collection. Versions keep FRI's `vYYYYMMDDTHHMMSSZ` IDs, and ingest asset keys are collection-qualified (`ingest/climate-risk-index/<dataset>/<file>`).
+- `mirrored_versions.py` holds the shared rules. `metadata/mirror_manifest.json` marks a complete mirrored version: discovery registers it even with a timestamp version, catalog reads only its Parquet or inventories it as an archive, and publish never deletes or regenerates its upstream files. Promotion requires `metadata/upstream_status.json` to be publishable.
+- The Portolan per-version record still requires `geoparquet/`, so only `fri/*` versions can get STAC records today. Collection title and description come from `climate-risk-index/metadata/collections.json`, which the ingest creates.
+
 #### Sensors
 
 - `version_discovery_sensor` (`definitions.py`) walks staging (GCS via `gcsfs.find`, local via directory walk), finds `dataset_slug/file_slug/version` with at least one recognized format dir, skips if `metadata/quality_manifest.json` exists, then `add_dynamic_partitions` + `RunRequest` for the corresponding **catalog** asset. Pairs not in `PARTITIONS_BY_PAIR` are skipped (no silent asset creation).

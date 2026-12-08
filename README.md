@@ -24,6 +24,22 @@ Example: `gs://<staging-bucket>/amtrak-stations/amtrak-stations/v20260407T204046
 
 Set `HIFLD_STAGING_COLLECTIONS=hifld,openfema` to opt into discovery across those collection prefixes. Without it, discovery continues to use `HIFLD_STAGING_PREFIX` as before. Discovery registers eligible staged partitions; catalog generation, conversion and publication remain separate steps. Qualified partitions scope catalog, format, quality-check and publication operations to their own collection. The HIFLD archive license flag does not apply to another collection.
 
+**Climate Risk Index collection** — `climate-risk-index` mirrors the Future Risk Index (FRI) rebuild maintained by Fulton Ring and Public Environmental Data Partners: risk outputs (`fri/*`), baselines (`nri/*`), boundaries (`census-boundaries/*`) and climate sources (`loca2`, `nex-gddp-cmip6`, `nex-gddp-fwi`, `landfire`). Each ingest asset (`ingest/climate-risk-index/<dataset>/<file>`, defined in `assets/climate_risk_index.py`) copies exactly one FRI version to `climate-risk-index/<dataset>/<file>/<FRI version>/`, keeping FRI's paths and version ID. Without a `version` it follows the pair's FRI `latest-version` link; it never copies history. Copies use GCS server-side rewrites, skip identical objects and fail rather than overwrite a differing one. The ingest records every object in `metadata/mirror_manifest.json`, written last, and FRI's release decision in `metadata/upstream_status.json`, and it registers the partition `climate-risk-index/<dataset>/<file>/<version>`.
+
+- `FRI_RESULTS_BUCKET` (default `future-risk-index-results`), `FRI_RESULTS_PREFIX` (default `future-risk-index`), `FRI_RESULTS_ANONYMOUS` (default `1`: read the public bucket without credentials; `0` uses ADC) and `FRI_COPY_WORKERS` (default `16`).
+- Versions with a mirror manifest are cataloged from their Parquet table (`geoparquet/`, or a single Parquet file at the version root) or, failing that, as file archives. An archive's quality manifest inventories its files and reads Zarr metadata and GeoTIFF headers. Publish reuses mirrored GeoParquet, derives GeoPackage, PMTiles and shapefile output from it, skips conversions for archives (`archive_only_version`) and never deletes mirrored files. FRI's own `LICENSE.md` is published unchanged; the HIFLD public-domain mark does not apply.
+- Promotion refuses a version unless FRI's `_releases/<version>.json` marks it publishable. Re-run the ingest after FRI review to refresh the status, or set `HIFLD_PUBLISH_UNPUBLISHABLE_MIRRORS=1` to override deliberately.
+- Add `climate-risk-index` to `HIFLD_STAGING_COLLECTIONS` for sensor discovery. To ingest one explicit version and then publish it:
+
+```bash
+uv run dagster asset materialize -m dagster_hifld.definitions \
+  --select 'ingest/climate-risk-index/fri/counties' \
+  --config-json '{"ops": {"ingest__climate_risk_index__fri__counties": {"config": {"version": "v20261111T211638Z"}}}}'
+uv run dagster asset materialize -m dagster_hifld.definitions \
+  --select 'publish/catalog,publish/formats/geopackage,publish/formats/geoparquet,publish/formats/pmtiles,publish/formats/shapefile_zip,publish/promote' \
+  --partition 'climate-risk-index/fri/counties/v20261111T211638Z'
+```
+
 **Published file inventory** — Publication indexes version-level raw files and supporting metadata as well as geospatial outputs. STAC assets and SQLite `asset_objects` retain full version-relative paths, media types, sizes, checksums and storage generations. The webapp can list and download these indexed objects without enumerating the bucket. Internal, hidden, temporary and approval files are excluded. Generic files do not become map or query sources merely by being indexed.
 
 Collection- and dataset-level metadata inventory, and mapping a shared multi-layer source into independently cataloged logical files, remain separate preparation work. This does not create a recurring OpenFEMA ingestion asset or automatically publish the preserved NFIP archive.
