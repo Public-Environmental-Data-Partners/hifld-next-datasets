@@ -67,6 +67,12 @@ This is separate from the Agno `find-dataset-sources` CLI. It implements a **thr
 - Adding a new **simple** dataset: add the pair to `_DATASET_FILE_PAIRS_BASE` in `partitions.py`, add ingest + catalog + publish wiring (and checks if desired), matching existing agency modules.
 - Adding a **large** dataset with many file slugs: add `*_DATASET_FILE_PAIRS` (or equivalent) in that dataset’s module (see census blocks), then extend `DATASET_FILE_PAIRS` in `partitions.py` with `*THAT_LIST` only—keep the long tables out of `partitions.py`.
 
+#### Mirrored collections (Climate Risk Index)
+
+- `assets/climate_risk_index.py` mirrors Future Risk Index versions into the `climate-risk-index` collection. Versions keep FRI's `vYYYYMMDDTHHMMSSZ` IDs, and ingest asset keys are collection-qualified (`ingest/climate-risk-index/<dataset>/<file>`). Each pair has a storage mode: `copied` for outputs, baselines and boundaries, and `referenced` for climate sources, whose data objects stay in FRI's bucket.
+- `mirrored_versions.py` holds the shared rules. `metadata/mirror_manifest.json` marks a complete mirrored version and records `storage_mode` plus a per-object `storage` (`hifld` or `upstream`). Discovery registers such versions even with timestamp IDs. Catalog reads only their Parquet or inventories them as archives, using range reads on FRI for upstream objects. Publish never deletes or regenerates upstream files, and promotion requires `metadata/upstream_status.json` to be publishable.
+- The Portolan record builds upstream objects from the mirror manifest, with FRI as the canonical `asset_locations` entry, instead of listing HIFLD storage. Mirrored versions without `geoparquet/` still publish records; ordinary versions still require generated GeoParquet. Collection title and description come from `climate-risk-index/metadata/collections.json`, which the ingest creates. The webapp's `CATALOG_STORAGE_LOCATIONS_JSON` (set in hifld-next-iac) must list the `gcp-future-risk-index-results` slug, or it drops these assets.
+
 #### Sensors
 
 - `version_discovery_sensor` (`definitions.py`) walks staging (GCS via `gcsfs.find`, local via directory walk), finds `dataset_slug/file_slug/version` with at least one recognized format dir, skips if `metadata/quality_manifest.json` exists, then `add_dynamic_partitions` + `RunRequest` for the corresponding **catalog** asset. Pairs not in `PARTITIONS_BY_PAIR` are skipped (no silent asset creation).

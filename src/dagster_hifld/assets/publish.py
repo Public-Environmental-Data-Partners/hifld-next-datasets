@@ -20,6 +20,7 @@ from dagster import AssetKey, Output, asset
 from shapely.geometry import shape
 
 from dagster_hifld.catalog import (
+    geoparquet_metadata,
     summarize_staged_catalog,
     _with_large_geojson_support,
     write_catalog_metadata,
@@ -43,6 +44,12 @@ from dagster_hifld.partitions import (
     parse_publish_partition_identity,
     resolve_publish_partition,
 )
+from dagster_hifld.mirrored_versions import (
+    ARCHIVE_ONLY_SKIP_REASON,
+    MIRROR_MANIFEST_PATH,
+    parquet_source_keys,
+    require_publishable_mirror,
+)
 from dagster_hifld.promotion import promote_immutable_objects, write_immutable_object
 from dagster_hifld.resources import (
     PublishedStorageResource,
@@ -60,6 +67,7 @@ from dagster_hifld.source_formats import (
 
 _PROMOTED_SOURCE_FORMAT_DIRS = CANONICAL_SOURCE_FORMAT_DIRS
 _PROCESSING_SOURCE_FORMAT_DIRS = CANONICAL_SOURCE_FORMAT_PRECEDENCE
+_MIRRORED_PROCESSING_DIRS = (*CANONICAL_SOURCE_FORMAT_PRECEDENCE, "unknown")
 logger = logging.getLogger(__name__)
 
 
@@ -149,6 +157,156 @@ class PublishedFormatOutput:
     source_metadata: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class _MirroredLayout:
+    parquet_keys: tuple[str, ...]
+
+    @property
+    def archive_only(self) -> bool:
+        return not self.parquet_keys
+
+
+def _mirrored_layout(
+    storage: StagingStorageResource,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    keys: list[str] | None = None,
+) -> _MirroredLayout | None:
+    """Describe a mirrored version from one listing; None for ordinary versions."""
+    if keys is None:
+        keys = storage.list_keys(dataset_slug, file_slug, version)
+    relative_keys = [
+        relative_key
+        for key in keys
+        if (relative_key := _relative_version_key(storage, dataset_slug, file_slug, version, key))
+    ]
+    if MIRROR_MANIFEST_PATH not in relative_keys:
+        return None
+    return _MirroredLayout(parquet_source_keys(relative_keys))
+
+
+def _staged_parquet_is_geo(storage: StagingStorageResource, storage_key: str) -> bool:
+    from pyarrow import parquet
+
+    if storage.use_local or not storage.bucket:
+        return geoparquet_metadata(Path(storage.local_dir).resolve() / storage_key) is not None
+    if storage._uses_s3():
+        with tempfile.TemporaryDirectory(prefix="hifld-parquet-footer-") as temporary:
+            local_path = Path(temporary) / "source.parquet"
+            storage.download_key_to(storage_key, local_path)
+            return geoparquet_metadata(local_path) is not None
+
+    import gcsfs
+
+    with gcsfs.GCSFileSystem().open(f"{storage.bucket}/{storage_key}", "rb") as source:
+        metadata = parquet.ParquetFile(source).schema_arrow.metadata or {}
+    return b"geo" in metadata
+
+
+def _mirrored_parquet_storage_keys(
+    storage: StagingStorageResource,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    layout: _MirroredLayout,
+) -> list[str]:
+    return [
+        storage._ensure_prefixed(
+            storage.build_target_location(dataset_slug, file_slug, version, key)
+        )
+        for key in layout.parquet_keys
+    ]
+
+
+def _generate_mirrored_geopackage(
+    staging_storage: StagingStorageResource,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    layout: _MirroredLayout,
+) -> list[PublishedFormatOutput]:
+    """Derive the HIFLD GeoPackage from a mirrored GeoParquet without touching it."""
+    if layout.archive_only:
+        return [_skip_output(file_slug, "geopackage", ARCHIVE_ONLY_SKIP_REASON)]
+    storage_keys = _mirrored_parquet_storage_keys(
+        staging_storage, dataset_slug, file_slug, version, layout
+    )
+    if not _staged_parquet_is_geo(staging_storage, storage_keys[0]):
+        return [_skip_output(file_slug, "geopackage", "non_spatial_source")]
+    include = tuple(sorted({key.split("/", 1)[0] for key in layout.parquet_keys}))
+    with staging_storage.get_local_version_dir(
+        dataset_slug, file_slug, version, include_directories=include
+    ) as version_dir:
+        frames = [gpd.read_parquet(Path(version_dir) / key) for key in layout.parquet_keys]
+        gdf = frames[0] if len(frames) == 1 else gpd.pd.concat(frames, ignore_index=True)
+        renamed = _geopackage_safe_column_names(list(gdf.columns))
+        if renamed:
+            gdf = gdf.rename(columns=renamed)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir) / "geopackage"
+            out_dir.mkdir()
+            gdf.to_file(
+                out_dir / f"{file_slug}.gpkg",
+                driver="GPKG",
+                engine="pyogrio",
+                layer=file_slug,
+            )
+            return [
+                PublishedFormatOutput(
+                    file_slug,
+                    "geopackage",
+                    remote_path,
+                    {"renamed_columns": renamed} if renamed else None,
+                )
+                for remote_path in _upload_tree(
+                    staging_storage, out_dir, dataset_slug, file_slug, version, "geopackage"
+                )
+            ]
+
+
+def _geopackage_safe_column_names(columns: list[str]) -> dict[str, str]:
+    """Rename columns that collide case-insensitively, which GeoPackage rejects."""
+    seen = {str(column).casefold() for column in columns}
+    used: set[str] = set()
+    renamed: dict[str, str] = {}
+    for column in columns:
+        folded = str(column).casefold()
+        if folded not in used:
+            used.add(folded)
+            continue
+        suffix = 2
+        while f"{folded}_{suffix}" in seen or f"{folded}_{suffix}" in used:
+            suffix += 1
+        renamed[column] = f"{column}_{suffix}"
+        used.add(f"{folded}_{suffix}")
+    return renamed
+
+
+def _reuse_mirrored_geoparquet(
+    staging_storage: StagingStorageResource,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    layout: _MirroredLayout,
+) -> list[PublishedFormatOutput]:
+    """Report the upstream GeoParquet as the published GeoParquet, as-is."""
+    if layout.archive_only:
+        return [_skip_output(file_slug, "geoparquet", ARCHIVE_ONLY_SKIP_REASON)]
+    storage_keys = _mirrored_parquet_storage_keys(
+        staging_storage, dataset_slug, file_slug, version, layout
+    )
+    if not _staged_parquet_is_geo(staging_storage, storage_keys[0]):
+        return [_skip_output(file_slug, "geoparquet", "non_spatial_source")]
+    if layout.parquet_keys[0].startswith("geoparquet/"):
+        return _published_outputs_from_keys(dataset_slug, file_slug, version, storage_keys)
+    return [
+        PublishedFormatOutput(
+            file_slug, "geoparquet", storage_keys[0], {"mirrored_root_parquet": True}
+        )
+    ]
+
+
 def _copy_metadata_files(
     staging_storage: StagingStorageResource,
     published_storage: PublishedStorageResource,
@@ -216,6 +374,8 @@ def _copy_version_files(
     version: str,
 ) -> list[str]:
     keys = staging_storage.list_keys(dataset_slug, file_slug, version)
+    if _mirrored_layout(staging_storage, dataset_slug, file_slug, version, keys) is not None:
+        require_publishable_mirror(staging_storage, dataset_slug, file_slug, version)
     legacy = _legacy_unknown_shapefile_archive(
         staging_storage, dataset_slug, file_slug, version, keys
     )
@@ -596,7 +756,9 @@ def _prepare_format_publish(
     )
     if not existing:
         return []
-    if not _publish_overwrite_enabled():
+    if not _publish_overwrite_enabled() or _mirrored_layout(
+        storage, dataset_slug, file_slug, version
+    ) is not None:
         return existing
     storage.delete_prefix(
         storage.build_target_location(
@@ -791,6 +953,11 @@ def _copy_or_generate_geopackage(
             )
             for key in staged_geopackage_keys
         ]
+    mirrored = _mirrored_layout(staging_storage, dataset_slug, file_slug, version)
+    if mirrored is not None:
+        return _generate_mirrored_geopackage(
+            staging_storage, dataset_slug, file_slug, version, mirrored
+        )
 
     existing = _prepare_format_publish(
         staging_storage,
@@ -845,6 +1012,11 @@ def _write_and_publish_geoparquet(
     version: str,
     policy: GeoParquetWritePolicy | None = None,
 ) -> list[PublishedFormatOutput]:
+    mirrored = _mirrored_layout(staging_storage, dataset_slug, file_slug, version)
+    if mirrored is not None:
+        return _reuse_mirrored_geoparquet(
+            staging_storage, dataset_slug, file_slug, version, mirrored
+        )
     existing = _prepare_format_publish(
         staging_storage,
         dataset_slug,
@@ -1061,11 +1233,19 @@ def _write_and_publish_pmtiles(
     file_slug: str,
     version: str,
 ) -> list[PublishedFormatOutput]:
+    mirrored = _mirrored_layout(staging_storage, dataset_slug, file_slug, version)
+    if mirrored is not None and mirrored.archive_only:
+        return [_skip_output(file_slug, "pmtiles", ARCHIVE_ONLY_SKIP_REASON)]
     existing = _prepare_format_publish(staging_storage, dataset_slug, file_slug, version, "pmtiles")
     if existing:
         return _existing_format_outputs(dataset_slug, file_slug, version, existing)
     outputs: list[PublishedFormatOutput] = []
-    with staging_storage.get_local_version_dir(dataset_slug, file_slug, version) as version_dir:
+    with staging_storage.get_local_version_dir(
+        dataset_slug,
+        file_slug,
+        version,
+        include_directories=_MIRRORED_PROCESSING_DIRS if mirrored is not None else None,
+    ) as version_dir:
         processed = _discover_staged_formats(Path(version_dir))
         preferred, data_file, format_type = select_processing_input(processed)
         if not preferred or data_file is None or format_type is None:
@@ -1115,6 +1295,9 @@ def _write_and_publish_shapefile_zip(
     version: str,
     policy: ShapefileZipPolicy | None = None,
 ) -> list[PublishedFormatOutput]:
+    mirrored = _mirrored_layout(staging_storage, dataset_slug, file_slug, version)
+    if mirrored is not None and mirrored.archive_only:
+        return [_skip_output(file_slug, "shapefile", ARCHIVE_ONLY_SKIP_REASON)]
     staged_shapefile_keys = _published_format_keys(
         staging_storage,
         dataset_slug,
@@ -1149,7 +1332,12 @@ def _write_and_publish_shapefile_zip(
     ):
         return [_skip_output(file_slug, "shapefile", "estimated_size_exceeds_limit")]
     outputs: list[PublishedFormatOutput] = []
-    with staging_storage.get_local_version_dir(dataset_slug, file_slug, version) as version_dir:
+    with staging_storage.get_local_version_dir(
+        dataset_slug,
+        file_slug,
+        version,
+        include_directories=_MIRRORED_PROCESSING_DIRS if mirrored is not None else None,
+    ) as version_dir:
         processed = _discover_staged_formats(Path(version_dir))
         preferred, data_file, format_type = select_processing_input(processed)
         if not preferred or data_file is None or format_type is None:

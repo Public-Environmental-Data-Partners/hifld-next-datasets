@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -22,6 +22,12 @@ from pyproj import CRS, Transformer
 from shapely import from_wkb, total_bounds
 
 from dagster_hifld.assets.publish import run_local_version_pipeline
+from dagster_hifld.mirrored_versions import (
+    MIRROR_MANIFEST_PATH,
+    is_mirrored_version,
+    is_upstream_object,
+    parquet_source_keys,
+)
 from dagster_hifld.promotion import promote_immutable_objects, write_immutable_object
 from dagster_hifld.resources import (
     PublishedStorageResource,
@@ -327,8 +333,9 @@ def validate_converted_columns(
         raise ValueError("Generated GeoParquet is missing its primary geometry field.")
 
 
-def inspect_geoparquet(version_dir: Path) -> GeoParquetFacts:
-    paths = sorted((version_dir / "geoparquet").rglob("*.parquet"))
+def inspect_geoparquet(version_dir: Path, paths: list[Path] | None = None) -> GeoParquetFacts:
+    if paths is None:
+        paths = sorted((version_dir / "geoparquet").rglob("*.parquet"))
     if not paths:
         raise ValueError("Generated GeoParquet is required before publication.")
     first = pa_parquet.ParquetFile(paths[0])
@@ -530,7 +537,130 @@ def _record_assets(
                 else ("data",),
             )
         )
+    assets.extend(_referenced_assets(published, request))
     return tuple(assets)
+
+
+_REFERENCED_MEDIA_TYPES = {
+    ".nc": "application/x-netcdf",
+    ".nc4": "application/x-netcdf",
+    ".tif": "image/tiff; application=geotiff",
+    ".tiff": "image/tiff; application=geotiff",
+}
+
+
+def _referenced_assets(
+    published: PublishedStorageResource, request: PortolanPublishRequest
+) -> tuple[AssetRecord, ...]:
+    """Describe objects a mirrored version references in its upstream bucket.
+
+    The canonical location is the upstream storage, recorded in the version's
+    mirror manifest; nothing is listed or hashed in HIFLD storage. Each Zarr
+    store becomes one asset rooted at the store directory.
+    """
+    logical_prefix = f"{request.dataset_slug}/{request.file_slug}/{request.version}"
+    manifest_key = f"{logical_prefix}/{MIRROR_MANIFEST_PATH}"
+    if not published.object_exists(manifest_key):
+        return ()
+    manifest = json.loads(published.read_key(manifest_key))
+    if not isinstance(manifest, dict):
+        raise TypeError(f"Mirror manifest must be an object: {manifest_key}")
+    source = manifest.get("source") or {}
+    storage_slug = str(source.get("storage_slug") or "upstream")
+    groups: dict[str, list[dict[str, object]]] = {}
+    for item in manifest.get("objects", []):
+        if not isinstance(item, dict) or not is_upstream_object(item):
+            continue
+        parts = PurePosixPath(str(item["path"])).parts
+        store = next(
+            (index for index, part in enumerate(parts[:-1]) if part.lower().endswith(".zarr")),
+            None,
+        )
+        asset_path = "/".join(parts[: store + 1]) if store is not None else str(item["path"])
+        groups.setdefault(asset_path, []).append(item)
+    assets: list[AssetRecord] = []
+    for asset_path, items in sorted(groups.items()):
+        if not is_publication_path(asset_path):
+            continue
+        first = items[0]
+        single = len(items) == 1 and first["path"] == asset_path
+        object_key = (
+            str(first["object_key"])
+            if single
+            else str(first["object_key"]).removesuffix(str(first["path"])) + asset_path + "/"
+        )
+        href = (
+            str(first["href"])
+            if single
+            else f"{str(source['public_base_url']).rstrip('/')}/{quote(object_key, safe='/')}"
+        )
+        asset_parts = asset_path.split("/")
+        format_key = (
+            asset_parts[0]
+            if len(asset_parts) > 1
+            else Path(asset_path).suffix.lstrip(".") or "source"
+        )
+        suffix = Path(asset_path).suffix.lower()
+        media_type = (
+            "application/vnd+zarr"
+            if not single
+            else _REFERENCED_MEDIA_TYPES.get(suffix)
+            or _MEDIA_TYPES.get(suffix)
+            or mimetypes.guess_type(asset_path)[0]
+            or "application/octet-stream"
+        )
+        sha256 = first.get("sha256") if single else None
+        assets.append(
+            AssetRecord(
+                key=f"{format_key}-{hashlib.sha256(f'{logical_prefix}/{asset_path}'.encode()).hexdigest()[:12]}",
+                format_key=format_key,
+                title=Path(asset_path).name,
+                href=href,
+                media_type=media_type,
+                size_bytes=sum(int(item.get("size") or 0) for item in items),
+                sha256=sha256 if isinstance(sha256, str) else None,
+                storage_slug=storage_slug,
+                storage_revision=str(first["generation"]) if single and first.get("generation") else None,
+                object_key=object_key,
+                relative_path=asset_path,
+                roles=("metadata", "source") if format_key == "metadata" else ("data",),
+            )
+        )
+    return tuple(assets)
+
+
+def _record_geoparquet_keys(
+    staging: StagingStorageResource, request: PortolanPublishRequest
+) -> list[str]:
+    """Version-relative GeoParquet files a record describes.
+
+    Ordinary versions use generated `geoparquet/`. A mirrored version may
+    instead expose one root GeoParquet, or none (tabular or file archive).
+    """
+    logical_prefix = f"{request.dataset_slug}/{request.file_slug}/{request.version}"
+    prefix = staging.prefix.strip("/")
+    relative_keys = [
+        key.removeprefix(f"{prefix}/" if prefix else "").removeprefix(f"{logical_prefix}/")
+        for key in staging.list_prefix(logical_prefix)
+    ]
+    geoparquet = sorted(
+        key for key in relative_keys if key.startswith("geoparquet/") and key.endswith(".parquet")
+    )
+    if geoparquet or not is_mirrored_version(
+        staging, request.dataset_slug, request.file_slug, request.version
+    ):
+        return geoparquet
+    quality = json.loads(
+        staging.read_bytes(
+            request.dataset_slug,
+            request.file_slug,
+            request.version,
+            _version_metadata_path(staging, request, "quality_manifest.json"),
+        )
+    )
+    if isinstance(quality, dict) and quality.get("catalog_mode") == "geoparquet":
+        return list(parquet_source_keys(relative_keys))
+    return []
 
 
 def _write_default_pmtiles_style(
@@ -707,21 +837,30 @@ def _prepare_portolan_record(
         _write_default_pmtiles_style(
             published_data, request, _record_assets(published_data, request)
         )
-    with staging_storage.get_local_version_dir(
-        request.dataset_slug,
-        request.file_slug,
-        request.version,
-        include_directories=("geoparquet",),
-    ) as version_dir:
-        local_version_dir = Path(version_dir)
-        facts = inspect_geoparquet(local_version_dir)
-        thumbnail = None
-        if convert or not published_data.object_exists(
-            f"{version_prefix}/thumbnail/thumbnail.png"
-        ):
-            thumbnail = render_geoparquet_thumbnail(
-                local_version_dir, facts.geometry_column
+    geoparquet_keys = _record_geoparquet_keys(staging_storage, request)
+    facts: GeoParquetFacts | None = None
+    thumbnail = None
+    if geoparquet_keys or not is_mirrored_version(
+        staging_storage, request.dataset_slug, request.file_slug, request.version
+    ):
+        with staging_storage.get_local_version_dir(
+            request.dataset_slug,
+            request.file_slug,
+            request.version,
+            include_directories=tuple(
+                sorted({key.split("/", 1)[0] for key in geoparquet_keys})
             )
+            or ("geoparquet",),
+        ) as version_dir:
+            local_version_dir = Path(version_dir)
+            geoparquet_paths = [local_version_dir / key for key in geoparquet_keys]
+            facts = inspect_geoparquet(local_version_dir, geoparquet_paths)
+            if convert or not published_data.object_exists(
+                f"{version_prefix}/thumbnail/thumbnail.png"
+            ):
+                thumbnail = render_geoparquet_thumbnail(
+                    local_version_dir, facts.geometry_column, geoparquet_paths
+                )
     if thumbnail is not None:
         write_immutable_object(
             published_data,
@@ -754,7 +893,7 @@ def _prepare_portolan_record(
     if not isinstance(source_dictionary, dict):
         raise TypeError("Production data dictionary must be a JSON object.")
     columns = columns_from_dictionary(source_dictionary)
-    if convert:
+    if convert and facts is not None:
         validate_converted_columns(columns, facts)
     source_quality = json.loads(
         staging_storage.read_bytes(
@@ -816,7 +955,7 @@ def _prepare_portolan_record(
             f"Collection absent from production export: {request.collection_slug}"
         )
     quality_feature_count = quality_value.get("feature_count")
-    if quality_feature_count != facts.feature_count:
+    if facts is not None and quality_feature_count != facts.feature_count:
         raise ValueError(
             "Quality manifest feature count does not match generated GeoParquet."
         )
@@ -898,8 +1037,10 @@ def _prepare_portolan_record(
         description_value
         if isinstance(description_value, str)
         else _source_text(file_manifest, "description"),
-        "spatial",
-        facts.feature_count,
+        "spatial" if facts is not None else _non_geoparquet_spatial_status(quality_value),
+        facts.feature_count
+        if facts is not None
+        else max(0, int(quality_feature_count or 0)),
         _record_assets(published_data, request),
         collection_title=request.collection_title
         or _source_text(collection_manifest, "name"),
@@ -912,12 +1053,12 @@ def _prepare_portolan_record(
         file_tags=manifest_tags(file_manifest),
         tags=tuple(dict.fromkeys((*keyword_tags, *category_tags))),
         columns=columns,
-        native_crs=facts.native_crs,
-        geometry_column=facts.geometry_column,
-        geometry_type=facts.geometry_type,
-        feature_id_column=facts.feature_id_column,
-        native_bbox=facts.native_bbox,
-        crs84_bbox=facts.crs84_bbox,
+        native_crs=facts.native_crs if facts is not None else None,
+        geometry_column=facts.geometry_column if facts is not None else None,
+        geometry_type=facts.geometry_type if facts is not None else None,
+        feature_id_column=facts.feature_id_column if facts is not None else None,
+        native_bbox=facts.native_bbox if facts is not None else None,
+        crs84_bbox=facts.crs84_bbox if facts is not None else None,
         source_version_description=_source_text(source_quality, "description") or None,
         source_version_bounds=_source_bounds(source_quality.get("bounds")),
         quality_passed=quality_passed,
@@ -975,6 +1116,14 @@ def _prepare_portolan_record(
         temporal_start=normalize_stac_datetime(source_dictionary.get("temporal_start")),
         temporal_end=normalize_stac_datetime(source_dictionary.get("temporal_end")),
     )
+
+
+def _non_geoparquet_spatial_status(quality: Mapping[str, object]) -> str:
+    """Map a catalog quality manifest onto the record's spatial status values."""
+    status = quality.get("spatial_status")
+    if status in {"all_null_geometry", "non_spatial_source"}:
+        return str(status)
+    return "non_spatial_source"
 
 
 def _source_publisher_from_storage(

@@ -15,6 +15,7 @@ class SupportedDatasetFile:
     file_slug: str
     description: str
     ingest_asset_key: AssetKey | None = None
+    collection: str | None = None
 
 
 def _from_ingest_assets() -> list[SupportedDatasetFile]:
@@ -22,6 +23,7 @@ def _from_ingest_assets() -> list[SupportedDatasetFile]:
     for asset_def in hifld_ingest_assets:
         asset_key = next(iter(asset_def.keys))
         dataset_slug, file_slug = asset_key.path[-2:]
+        collection = asset_key.path[1] if len(asset_key.path) == 4 else None
         description = None
         descriptions_by_key = getattr(asset_def, "descriptions_by_key", None) or {}
         description = descriptions_by_key.get(asset_key)
@@ -35,6 +37,7 @@ def _from_ingest_assets() -> list[SupportedDatasetFile]:
                 file_slug=file_slug,
                 description=description or f"{dataset_slug} dataset.",
                 ingest_asset_key=asset_key,
+                collection=collection,
             )
         )
     return supported
@@ -65,5 +68,12 @@ SUPPORTED_DATASET_FILES = [
 ]
 
 SUPPORTED_DATASET_FILE_PAIRS = [
-    (spec.dataset_slug, spec.file_slug) for spec in SUPPORTED_DATASET_FILES
+    (spec.dataset_slug, spec.file_slug)
+    for spec in SUPPORTED_DATASET_FILES
+    if spec.collection is None
+]
+SUPPORTED_COLLECTION_DATASET_FILE_PAIRS = [
+    (spec.collection, spec.dataset_slug, spec.file_slug)
+    for spec in SUPPORTED_DATASET_FILES
+    if spec.collection is not None
 ]

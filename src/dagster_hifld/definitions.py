@@ -16,6 +16,7 @@ from dagster import (
 
 from dagster_hifld.assets import hifld_dataset_assets
 from dagster_hifld.checks import hifld_asset_checks
+from dagster_hifld.mirrored_versions import MIRROR_MANIFEST_PATH, is_mirrored_version_name
 from dagster_hifld.partitions import (
     PUBLISH_PARTITION_NAME,
     PUBLISH_PARTITIONS,
@@ -155,10 +156,15 @@ def _iter_staged_version_paths(storage: StagingStorageResource):
                 if not file_dir.is_dir():
                     continue
                 for version_dir in file_dir.iterdir():
+                    if not version_dir.is_dir():
+                        continue
                     if (
-                        not version_dir.is_dir()
-                        or not SEMVER_VERSION_RE.match(version_dir.name)
+                        is_mirrored_version_name(version_dir.name)
+                        and (version_dir / MIRROR_MANIFEST_PATH).is_file()
                     ):
+                        yield dataset_dir.name, file_dir.name, version_dir.name
+                        continue
+                    if not SEMVER_VERSION_RE.match(version_dir.name):
                         continue
                     format_dirs = {
                         child.name for child in version_dir.iterdir() if child.is_dir()
@@ -192,11 +198,15 @@ def _iter_validated_gcs_staged_versions(
 ):
     keys_by_version: dict[tuple[str, str, str], list[str]] = {}
     formats_by_version: dict[tuple[str, str, str], set[str]] = {}
+    mirrored_versions: list[tuple[str, str, str]] = []
     for rel in object_names:
         parts = [part for part in rel.split("/") if part]
         if len(parts) < 5:
             continue
         dataset_slug, file_slug, version, format_dir = parts[:4]
+        if "/".join(parts[3:]) == MIRROR_MANIFEST_PATH and is_mirrored_version_name(version):
+            mirrored_versions.append((dataset_slug, file_slug, version))
+            continue
         if not SEMVER_VERSION_RE.match(version):
             continue
         if format_dir not in _STAGED_DISCOVERY_FORMAT_DIRS:
@@ -205,7 +215,10 @@ def _iter_validated_gcs_staged_versions(
         keys_by_version.setdefault(candidate, []).append(rel)
         formats_by_version.setdefault(candidate, set()).add(format_dir)
 
+    yield from dict.fromkeys(mirrored_versions)
     for candidate, formats in formats_by_version.items():
+        if candidate in mirrored_versions:
+            continue
         if formats & _SOURCE_FORMAT_DIRS:
             yield candidate
             continue
@@ -224,6 +237,17 @@ def _iter_validated_gcs_staged_versions(
             yield candidate
 
 
+def _discovery_globs(dataset_glob_prefix: str) -> list[str]:
+    """Server-side globs for staged sources plus mirrored-version manifests."""
+    return [
+        *(
+            f"{dataset_glob_prefix}*/v*.*.*/{format_dir}/**"
+            for format_dir in sorted(_STAGED_DISCOVERY_FORMAT_DIRS)
+        ),
+        f"{dataset_glob_prefix}*/v*/{MIRROR_MANIFEST_PATH}",
+    ]
+
+
 def _iter_gcs_staged_source_object_names(bucket: str, prefix: str):
     """Yield source object names using server-side glob filters when available."""
     try:
@@ -231,8 +255,7 @@ def _iter_gcs_staged_source_object_names(bucket: str, prefix: str):
 
         client = gcs_storage.Client()
         prefix_arg = f"{prefix.rstrip('/')}/" if prefix else None
-        for format_dir in sorted(_STAGED_DISCOVERY_FORMAT_DIRS):
-            glob = f"{prefix_arg or ''}*/*/v*.*.*/{format_dir}/**"
+        for glob in _discovery_globs(f"{prefix_arg or ''}*/"):
             for blob in client.list_blobs(
                 bucket,
                 prefix=prefix_arg,
@@ -311,8 +334,7 @@ def _iter_gcs_staged_source_object_names_for_dataset(
 ):
     prefix_arg = f"{prefix.rstrip('/')}/" if prefix else ""
     dataset_prefix = f"{prefix_arg}{dataset_slug}/"
-    for format_dir in sorted(_STAGED_DISCOVERY_FORMAT_DIRS):
-        glob = f"{dataset_prefix}*/v*.*.*/{format_dir}/**"
+    for glob in _discovery_globs(dataset_prefix):
         for blob in client.list_blobs(
             bucket,
             prefix=dataset_prefix,

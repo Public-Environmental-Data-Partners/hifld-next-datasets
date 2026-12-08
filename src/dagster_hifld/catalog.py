@@ -10,11 +10,22 @@ from pathlib import Path
 import fiona
 import geopandas as gpd
 import pandas as pd
+import pyarrow.dataset as pa_dataset
+import pyarrow.parquet as pa_parquet
+from pyproj import CRS
 from shapely.geometry import shape
 from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_float_dtype, is_hashable, is_integer_dtype
 
 from dagster_hifld.gdal import with_large_geojson_support as _with_large_geojson_support
 from dagster_hifld.file_geodatabase import iter_file_geodatabases
+from dagster_hifld.mirrored_versions import (
+    MIRROR_MANIFEST_PATH,
+    archive_quality_manifest,
+    is_mirrored_version,
+    parquet_source_keys,
+    read_version_json,
+    version_object_sizes,
+)
 from dagster_hifld.resources import StagingStorageResource
 from dagster_hifld.source_formats import (
     CANONICAL_SOURCE_FORMAT_PRECEDENCE,
@@ -57,6 +68,10 @@ def summarize_staged_catalog(
     *,
     source_metadata: dict | None = None,
 ) -> CatalogSummary:
+    if is_mirrored_version(staging, dataset_slug, file_slug, version):
+        return _summarize_mirrored_version(
+            staging, dataset_slug, file_slug, version, dictionary_name, source_metadata
+        )
     with staging.get_local_version_dir(dataset_slug, file_slug, version) as version_dir:
         version_path = Path(version_dir)
         reader_errors: list[str] = []
@@ -80,6 +95,135 @@ def summarize_staged_catalog(
             f"Attempted sources: {attempted}"
         )
     raise ValueError(f"No source files found for {dataset_slug}/{file_slug}/{version}")
+
+
+def _summarize_mirrored_version(
+    staging: StagingStorageResource,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    dictionary_name: str,
+    source_metadata: dict | None,
+) -> CatalogSummary:
+    """Catalog a mirrored version from its Parquet table, else as a file archive."""
+    sizes = version_object_sizes(staging, dataset_slug, file_slug, version)
+    parquet_keys = parquet_source_keys(sizes)
+    if parquet_keys:
+        include = tuple(sorted({key.split("/", 1)[0] for key in parquet_keys}))
+        with staging.get_local_version_dir(
+            dataset_slug, file_slug, version, include_directories=include
+        ) as version_dir:
+            return summarize_parquet_source(
+                [Path(version_dir) / key for key in parquet_keys],
+                dictionary_name,
+                source_metadata,
+            )
+    mirror_manifest = read_version_json(
+        staging, dataset_slug, file_slug, version, MIRROR_MANIFEST_PATH
+    ) or {}
+    return CatalogSummary(
+        quality_manifest=archive_quality_manifest(
+            staging, dataset_slug, file_slug, version, mirror_manifest, sizes
+        ),
+        data_dictionary=generate_data_dictionary(
+            pd.DataFrame(), dictionary_name, source_metadata=source_metadata
+        ),
+    )
+
+
+def geoparquet_metadata(path: Path) -> dict | None:
+    """Return a Parquet file's GeoParquet "geo" metadata, reading only the footer."""
+    raw = (pa_parquet.ParquetFile(path).schema_arrow.metadata or {}).get(b"geo")
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    if not isinstance(value, dict) or not isinstance(value.get("primary_column"), str):
+        return None
+    return value
+
+
+def summarize_parquet_source(
+    paths: list[Path],
+    dictionary_name: str,
+    source_metadata: dict | None,
+) -> CatalogSummary:
+    """Summarize (Geo)Parquet from the footer, a bounded row sample and one geometry pass."""
+    dataset = pa_dataset.dataset([str(path) for path in paths], format="parquet")
+    feature_count = int(dataset.count_rows())
+    sample_frame = dataset.head(CATALOG_SAMPLE_FEATURE_LIMIT).to_pandas()
+    geo = geoparquet_metadata(paths[0])
+    if geo is None:
+        quality = generate_quality_manifest(sample_frame, catalog_mode="tabular_parquet")
+        quality["feature_count"] = feature_count
+        quality["sampled_feature_count"] = len(sample_frame)
+        return CatalogSummary(
+            quality_manifest=quality,
+            data_dictionary=generate_data_dictionary(
+                sample_frame, dictionary_name, source_metadata=source_metadata
+            ),
+        )
+
+    primary = geo["primary_column"]
+    column_meta = (geo.get("columns") or {}).get(primary) or {}
+    if "crs" not in column_meta:
+        crs = "OGC:CRS84"
+    elif column_meta["crs"] is None:
+        crs = None
+    else:
+        crs = CRS.from_json_dict(column_meta["crs"])
+    sample_frame[primary] = gpd.GeoSeries.from_wkb(sample_frame[primary])
+    sample = gpd.GeoDataFrame(sample_frame, geometry=primary, crs=crs)
+
+    geometry = sample.geometry
+    non_empty = geometry.notna() & ~geometry.is_empty
+    sampled_null = int((~non_empty).sum())
+    sampled_invalid = int((~geometry[non_empty].is_valid).sum())
+    declared_types = [str(item).removesuffix(" Z") for item in column_meta.get("geometry_types") or []]
+    observed_types = sorted(geometry[non_empty].geom_type.dropna().unique().tolist())
+    geometry_types = sorted(set(declared_types)) or observed_types
+    geometry_type = (
+        geometry_types[0] if len(geometry_types) == 1 else "Mixed" if geometry_types else None
+    )
+    bbox = column_meta.get("bbox")
+    if isinstance(bbox, list) and len(bbox) == 4:
+        bounds = [round(float(value), 6) for value in bbox]
+    else:
+        full_geometry = gpd.GeoSeries.from_wkb(
+            dataset.to_table(columns=[primary]).column(primary).to_pylist()
+        )
+        bounds = (
+            [round(float(value), 6) for value in full_geometry.total_bounds]
+            if full_geometry.notna().any()
+            else None
+        )
+    spatial_status = "spatial" if int(non_empty.sum()) else "all_null_geometry"
+    quality_check_passed = feature_count > 0 and sampled_invalid == 0
+    if spatial_status == "spatial":
+        quality_check_passed = quality_check_passed and sampled_null == 0
+    columns = [column for column in sample.columns if column != primary]
+    quality = {
+        "version": "v1",
+        "feature_count": feature_count,
+        "bounds": bounds,
+        "geometry_type": geometry_type if spatial_status == "spatial" else None,
+        "invalid_geometry_count": sampled_invalid,
+        "null_geometry_count": sampled_null,
+        "quality_check_passed": quality_check_passed,
+        "columns_hash": hashlib.sha256(
+            json.dumps(columns, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+        "catalog_mode": "geoparquet",
+        "spatial_status": spatial_status,
+        "sampled_feature_count": len(sample),
+        "sampled_null_geometry_count": sampled_null,
+        "sampled_invalid_geometry_count": sampled_invalid,
+    }
+    return CatalogSummary(
+        quality_manifest=quality,
+        data_dictionary=generate_data_dictionary(
+            sample, dictionary_name, source_metadata=source_metadata
+        ),
+    )
 
 
 def generate_quality_manifest(gdf: pd.DataFrame, *, catalog_mode: str | None = None) -> dict:
