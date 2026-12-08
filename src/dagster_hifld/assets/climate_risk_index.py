@@ -8,9 +8,10 @@ FRI's relative paths and version ID as the HIFLD version and partition key.
 
 Storage is hybrid, chosen per pair and recorded per version:
 
-- ``copied`` (risk outputs, baselines, boundaries; about 2 GB): every object is
-  copied into staging with GCS server-side rewrites.
-- ``referenced`` (climate sources; about 197 GB): only FRI's version-root
+- ``copied`` (risk outputs, model inputs, baselines, boundaries, prepared Zarr
+  stores, LANDFIRE tiles): every object is copied into staging with GCS
+  server-side rewrites.
+- ``referenced`` (raw climate NetCDF; about 196 GB): only FRI's version-root
   documents and ``metadata/`` files are copied. Data objects stay in FRI's
   bucket and are recorded with their URI, generation and checksums.
 
@@ -63,34 +64,88 @@ CLIMATE_RISK_INDEX_DESCRIPTION = (
 DEFAULT_FRI_RESULTS_BUCKET = "future-risk-index-results"
 DEFAULT_FRI_RESULTS_PREFIX = "future-risk-index"
 FRI_RELEASES_PREFIX = "_releases"
+# Release manifests FRI may write for one version ID, primary first. The
+# supplementary manifest releases files FRI added under an already released
+# version ID (the split raw/prepared layout) without rewriting the primary
+# manifest, whose bytes are pinned.
+FRI_RELEASE_MANIFEST_NAMES = ("{version}.json", "{version}-split-layout.json")
 DEFAULT_FRI_COPY_WORKERS = 16
 DEFAULT_FRI_RESULTS_STORAGE_SLUG = "gcp-future-risk-index-results"
 COPIED = "copied"
 REFERENCED = "referenced"
 REFERENCED_COPY_MAX_BYTES = 5 * 1024 * 1024
 
+# File slug of each climate source's raw NetCDF, named by its native time
+# resolution as read from the files (LOCA2 and NEX-GDDP-CMIP6 have daily time
+# axes; NEX-GDDP-FWI files hold one year each, frequency "year").
+FRI_RAW_FILE_SLUGS = {
+    "loca2": "raw-daily",
+    "nex-gddp-cmip6": "raw-daily",
+    "nex-gddp-fwi": "raw-annual",
+}
+
 # (dataset_slug, file_slug, storage mode, description) in FRI's own naming.
+# Raw NetCDF stays referenced in FRI's bucket; prepared Zarr stores, LANDFIRE
+# tiles and model inputs are small enough to copy.
 FRI_DATASET_FILES = (
     ("fri", "counties", COPIED, "Future Risk Index results for counties (output)."),
     ("fri", "tracts", COPIED, "Future Risk Index results for census tracts (output)."),
+    (
+        "fri",
+        "model-inputs",
+        COPIED,
+        "Future Risk Index model inputs: county and tract climate-grid weights, "
+        "fuel shares and area IDs.",
+    ),
     ("nri", "counties", COPIED, "FEMA National Risk Index county baseline used by FRI."),
     ("nri", "tracts", COPIED, "FEMA National Risk Index tract baseline used by FRI."),
     ("census-boundaries", "counties", COPIED, "Census county boundaries used by FRI."),
     ("census-boundaries", "tracts", COPIED, "Census tract boundaries used by FRI."),
-    ("loca2", "loca2", REFERENCED, "LOCA2 downscaled climate inputs (NetCDF and Zarr)."),
+    (
+        "loca2",
+        FRI_RAW_FILE_SLUGS["loca2"],
+        REFERENCED,
+        "LOCA2 downscaled minimum temperature, raw NetCDF.",
+    ),
+    (
+        "loca2",
+        "prepared-histograms",
+        COPIED,
+        "LOCA2 minimum temperature histograms prepared by FRI (Zarr).",
+    ),
     (
         "nex-gddp-cmip6",
-        "nex-gddp-cmip6",
+        FRI_RAW_FILE_SLUGS["nex-gddp-cmip6"],
         REFERENCED,
-        "NASA NEX-GDDP-CMIP6 climate inputs (NetCDF and Zarr).",
+        "NASA NEX-GDDP-CMIP6 temperature and precipitation, raw NetCDF.",
+    ),
+    (
+        "nex-gddp-cmip6",
+        "prepared-monthly-means",
+        COPIED,
+        "NASA NEX-GDDP-CMIP6 monthly means prepared by FRI (Zarr).",
     ),
     (
         "nex-gddp-fwi",
-        "nex-gddp-fwi",
+        FRI_RAW_FILE_SLUGS["nex-gddp-fwi"],
         REFERENCED,
-        "NASA NEX-GDDP fire weather index inputs (NetCDF and Zarr).",
+        "NASA NEX-GDDP fire weather indices, raw NetCDF.",
     ),
-    ("landfire", "landfire", REFERENCED, "LANDFIRE fuel model rasters (GeoTIFF)."),
+    (
+        "nex-gddp-fwi",
+        "prepared-annual",
+        COPIED,
+        "NASA NEX-GDDP fire weather indices prepared by FRI (Zarr).",
+    ),
+    ("landfire", "fbfm40", COPIED, "LANDFIRE FBFM40 fuel model tiles (GeoTIFF)."),
+)
+# Pairs FRI split into the raw/prepared files above. Their published versions
+# stay in FRI's bucket but are unpublished from the HIFLD catalog.
+RETIRED_FRI_DATASET_FILES = (
+    ("loca2", "loca2"),
+    ("nex-gddp-cmip6", "nex-gddp-cmip6"),
+    ("nex-gddp-fwi", "nex-gddp-fwi"),
+    ("landfire", "landfire"),
 )
 CLIMATE_RISK_INDEX_DATASET_FILE_PAIRS = [
     (CLIMATE_RISK_INDEX_COLLECTION, dataset_slug, file_slug)
@@ -242,8 +297,29 @@ def resolve_fri_version(
     return version, resolved_from
 
 
-def read_fri_release(source: FriSource, version: str) -> dict[str, Any] | None:
-    return source.read_json(f"{FRI_RELEASES_PREFIX}/{version}.json")
+def _release_covers(release: dict[str, Any], version_prefix: str) -> bool:
+    return any(str(path).startswith(version_prefix) for path in (release.get("files") or {}))
+
+
+def read_fri_release(
+    source: FriSource, dataset_slug: str, file_slug: str, version: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return (key, manifest) of the release listing this version's files.
+
+    Falls back to the primary manifest, if any, when none lists them.
+    """
+    version_prefix = source.key(dataset_slug, file_slug, version) + "/"
+    fallback: tuple[str | None, dict[str, Any] | None] = (None, None)
+    for name in FRI_RELEASE_MANIFEST_NAMES:
+        key = f"{FRI_RELEASES_PREFIX}/{name.format(version=version)}"
+        release = source.read_json(key)
+        if release is None:
+            continue
+        if _release_covers(release, version_prefix):
+            return key, release
+        if fallback[1] is None:
+            fallback = (key, release)
+    return fallback
 
 
 def fri_upstream_status(
@@ -253,13 +329,12 @@ def fri_upstream_status(
     version: str,
     collection: dict[str, Any] | None,
     release: dict[str, Any] | None,
+    release_key: str | None = None,
 ) -> dict[str, Any]:
     """Summarize whether FRI has released this version for publication."""
-    release_key = f"{FRI_RELEASES_PREFIX}/{version}.json"
+    release_key = release_key or f"{FRI_RELEASES_PREFIX}/{version}.json"
     version_prefix = source.key(dataset_slug, file_slug, version) + "/"
-    in_release = bool(release) and any(
-        str(path).startswith(version_prefix) for path in (release.get("files") or {})
-    )
+    in_release = bool(release) and _release_covers(release, version_prefix)
     return {
         "schema_version": 1,
         "release_manifest_uri": source.uri(release_key) if release else None,
@@ -390,7 +465,7 @@ def mirror_fri_version(
     relatives = {relative for relative, _snapshot in objects}
     staged_relatives = {relative for relative, _snapshot in staged_objects}
     collection = source.read_json(f"{version_key}/collection.json")
-    release = read_fri_release(source, version)
+    release_key, release = read_fri_release(source, dataset_slug, file_slug, version)
     generated: list[str] = []
     if "metadata/source_manifest.json" not in relatives and collection is not None:
         # Absent upstream, so no referenced object can share this path.
@@ -429,7 +504,9 @@ def mirror_fri_version(
             }
         ],
     )
-    status = fri_upstream_status(source, dataset_slug, file_slug, version, collection, release)
+    status = fri_upstream_status(
+        source, dataset_slug, file_slug, version, collection, release, release_key
+    )
     staging.write_key(target(UPSTREAM_STATUS_PATH), _json_bytes(status))
 
     manifest = {

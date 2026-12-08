@@ -40,6 +40,7 @@ ARCHIVE_HEADER_SAMPLE_LIMIT = 25
 UPSTREAM_STORAGE = "upstream"
 _HEADER_READ_BYTES = 1024 * 1024
 _ZARR_METADATA_FILES = (".zmetadata", "zarr.json")
+GROUPED_ASSET_PARENTS = ("preview",)
 
 
 def is_mirrored_version_name(version: str) -> bool:
@@ -132,6 +133,23 @@ def require_publishable_mirror(
 def is_upstream_object(item: Mapping[str, Any]) -> bool:
     """Whether a mirror-manifest object stays in the upstream bucket."""
     return item.get("storage") == UPSTREAM_STORAGE
+
+
+def asset_group_path(relative_path: str) -> str | None:
+    """Directory published as one catalog asset for a mirrored object, if any.
+
+    A Zarr store is one asset rooted at its `*.zarr` directory. Each directory
+    below one of GROUPED_ASSET_PARENTS (such as FRI's per-tract
+    `preview/profiles/` and per-field `preview/fields/`) is one asset too,
+    so fanned-out previews do not become thousands of assets.
+    """
+    parts = PurePosixPath(relative_path).parts
+    for index, part in enumerate(parts[:-1]):
+        if part.lower().endswith(".zarr"):
+            return "/".join(parts[: index + 1])
+    if len(parts) > 2 and parts[0] in GROUPED_ASSET_PARENTS:
+        return "/".join(parts[:2])
+    return None
 
 
 def read_upstream_range(source: Mapping[str, Any], item: Mapping[str, Any], length: int) -> bytes:

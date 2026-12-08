@@ -6,12 +6,13 @@ import hashlib
 import json
 import mimetypes
 import os
+import posixpath
 import sqlite3
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -21,13 +22,16 @@ from dagster import DagsterInstance, Field, Out, job, op
 from pyproj import CRS, Transformer
 from shapely import from_wkb, total_bounds
 
+from dagster_hifld.assets.portolan import resolve_public_root, use_release_pointer
 from dagster_hifld.assets.publish import run_local_version_pipeline
 from dagster_hifld.mirrored_versions import (
     MIRROR_MANIFEST_PATH,
+    asset_group_path,
     is_mirrored_version,
     is_upstream_object,
     parquet_source_keys,
 )
+from dagster_hifld.partitions import parse_publish_partition_identity
 from dagster_hifld.promotion import promote_immutable_objects, write_immutable_object
 from dagster_hifld.resources import (
     PublishedStorageResource,
@@ -44,6 +48,7 @@ from .catalog import (
     ColumnRecord,
     build_catalog_sqlite,
     is_publication_path,
+    remove_catalog_version,
     render_portolan_tree,
     update_catalog_sqlite,
     version_sort_key,
@@ -456,13 +461,19 @@ def _record_assets(
     published: PublishedStorageResource, request: PortolanPublishRequest
 ) -> tuple[AssetRecord, ...]:
     logical_prefix = f"{request.dataset_slug}/{request.file_slug}/{request.version}"
+    mirrored = published.object_exists(f"{logical_prefix}/{MIRROR_MANIFEST_PATH}")
     assets: list[AssetRecord] = []
+    groups: dict[str, list[str]] = {}
     for key in published.list_prefix(logical_prefix):
         prefix = published.prefix.strip("/")
         relative = key.removeprefix(prefix + "/") if prefix else key
         if not relative.startswith(logical_prefix + "/"):
             continue
         version_relative = relative.removeprefix(logical_prefix + "/")
+        group = asset_group_path(version_relative) if mirrored else None
+        if group is not None:
+            groups.setdefault(group, []).append(key)
+            continue
         if not is_publication_path(version_relative):
             continue
         if version_relative in {"collection.json", "catalog.json", "AGENTS.md", "README.md", "LICENSE.md"}:
@@ -537,7 +548,67 @@ def _record_assets(
                 else ("data",),
             )
         )
+    assets.extend(_grouped_assets(published, request, groups))
     assets.extend(_referenced_assets(published, request))
+    return tuple(assets)
+
+
+_ZARR_MEDIA_TYPE = "application/vnd+zarr"
+
+
+def _group_media_type(group: str, member_paths: list[str]) -> str:
+    if group.lower().endswith(".zarr"):
+        return _ZARR_MEDIA_TYPE
+    types = {
+        _MEDIA_TYPES.get(Path(path).suffix.lower())
+        or mimetypes.guess_type(path)[0]
+        or "application/octet-stream"
+        for path in member_paths
+    }
+    return types.pop() if len(types) == 1 else "application/octet-stream"
+
+
+def _grouped_assets(
+    published: PublishedStorageResource,
+    request: PortolanPublishRequest,
+    groups: dict[str, list[str]],
+) -> tuple[AssetRecord, ...]:
+    """Describe each grouped directory of a mirrored version as one asset.
+
+    Sizes come from one listing per group; members are not hashed one by one.
+    """
+    if not groups:
+        return ()
+    logical_prefix = f"{request.dataset_slug}/{request.file_slug}/{request.version}"
+    prefix = published.prefix.strip("/")
+    assets: list[AssetRecord] = []
+    for group, keys in sorted(groups.items()):
+        if not is_publication_path(group):
+            continue
+        sizes = {
+            snapshot.key: snapshot.size
+            for snapshot in published.list_object_snapshots(f"{logical_prefix}/{group}")
+        }
+        missing = [key for key in keys if key not in sizes]
+        if missing:
+            raise RuntimeError(f"Published object disappeared during asset scan: {missing[0]}")
+        directory_key = f"{prefix}/" if prefix else ""
+        directory_key += f"{logical_prefix}/{group}/"
+        format_key = group.split("/", 1)[0]
+        assets.append(
+            AssetRecord(
+                key=f"{format_key}-{hashlib.sha256(f'{logical_prefix}/{group}'.encode()).hexdigest()[:12]}",
+                format_key=format_key,
+                title=Path(group).name,
+                href=f"{request.public_root}/{quote(directory_key, safe='/')}",
+                media_type=_group_media_type(group, keys),
+                size_bytes=sum(sizes[key] for key in keys),
+                sha256=None,
+                storage_slug=request.storage_slug,
+                object_key=directory_key,
+                relative_path=group,
+            )
+        )
     return tuple(assets)
 
 
@@ -555,8 +626,9 @@ def _referenced_assets(
     """Describe objects a mirrored version references in its upstream bucket.
 
     The canonical location is the upstream storage, recorded in the version's
-    mirror manifest; nothing is listed or hashed in HIFLD storage. Each Zarr
-    store becomes one asset rooted at the store directory.
+    mirror manifest; nothing is listed or hashed in HIFLD storage. Each
+    directory `asset_group_path` names (a Zarr store, a fanned-out preview
+    directory) becomes one asset rooted at that directory.
     """
     logical_prefix = f"{request.dataset_slug}/{request.file_slug}/{request.version}"
     manifest_key = f"{logical_prefix}/{MIRROR_MANIFEST_PATH}"
@@ -571,12 +643,7 @@ def _referenced_assets(
     for item in manifest.get("objects", []):
         if not isinstance(item, dict) or not is_upstream_object(item):
             continue
-        parts = PurePosixPath(str(item["path"])).parts
-        store = next(
-            (index for index, part in enumerate(parts[:-1]) if part.lower().endswith(".zarr")),
-            None,
-        )
-        asset_path = "/".join(parts[: store + 1]) if store is not None else str(item["path"])
+        asset_path = asset_group_path(str(item["path"])) or str(item["path"])
         groups.setdefault(asset_path, []).append(item)
     assets: list[AssetRecord] = []
     for asset_path, items in sorted(groups.items()):
@@ -602,7 +669,7 @@ def _referenced_assets(
         )
         suffix = Path(asset_path).suffix.lower()
         media_type = (
-            "application/vnd+zarr"
+            _group_media_type(asset_path, [str(item["path"]) for item in items])
             if not single
             else _REFERENCED_MEDIA_TYPES.get(suffix)
             or _MEDIA_TYPES.get(suffix)
@@ -1573,25 +1640,217 @@ def _merge_catalog_children(
         isinstance(link, dict) and link.get("rel") == "latest-version"
         for link in (*previous_links, *current_links)
     ):
-        versions: list[tuple[tuple[int, int, int, int, int, str, str], str, str]] = []
-        for href in children:
-            parts = href.rstrip("/").split("/")
-            if len(parts) < 2 or parts[-1] != "collection.json":
-                continue
-            label = parts[-2]
-            versions.append((version_sort_key(label), href, label))
-        if versions:
-            _, href, label = max(versions)
-            merged_links.append(
-                {
-                    "rel": "latest-version",
-                    "href": href,
-                    "type": "application/json",
-                    "title": label,
-                }
-            )
+        latest = _latest_version_link(children)
+        if latest is not None:
+            merged_links.append(latest)
     current["links"] = merged_links
     return current
+
+
+def _latest_version_link(child_hrefs) -> dict[str, object] | None:
+    versions: list[tuple[tuple[int, int, int, int, int, str, str], str, str]] = []
+    for href in child_hrefs:
+        parts = href.rstrip("/").split("/")
+        if len(parts) < 2 or parts[-1] != "collection.json":
+            continue
+        label = parts[-2]
+        versions.append((version_sort_key(label), href, label))
+    if not versions:
+        return None
+    _, href, label = max(versions)
+    return {
+        "rel": "latest-version",
+        "href": href,
+        "type": "application/json",
+        "title": label,
+    }
+
+
+def unpublish_portolan_version(
+    collection_slug: str,
+    dataset_slug: str,
+    file_slug: str,
+    version: str,
+    *,
+    public_root: str,
+    published: PublishedStorageResource | None = None,
+    use_release_pointer: bool = True,
+) -> dict[str, object]:
+    """Remove one published version from the catalog SQLite and STAC navigation.
+
+    The file and dataset are dropped from navigation too when the version was
+    their last one. With the release pointer, a new immutable bundle without
+    the version's documents is written and the pointer is swapped
+    conditionally, so earlier releases stay available for rollback. Without
+    it, only the parent catalogs and SQLite are rewritten. Data objects and
+    the version's own documents in storage are never deleted.
+    """
+    storage = (published or PublishedStorageResource.from_env()).model_copy(
+        update={"prefix": ""}
+    )
+    public_root = public_root.rstrip("/")
+    version_path = f"{collection_slug}/{dataset_slug}/{file_slug}/{version}"
+    pointer_snapshot = (
+        storage.object_snapshot(RELEASE_POINTER_KEY) if use_release_pointer else None
+    )
+    previous_pointer = (
+        ReleasePointer.parse(storage.read_key(RELEASE_POINTER_KEY))
+        if pointer_snapshot is not None
+        else None
+    )
+    generation = str(uuid4())
+    if use_release_pointer:
+        old_root = (
+            f"{public_root}/releases/{previous_pointer.generation}"
+            if previous_pointer is not None
+            else public_root
+        )
+        new_root = f"{public_root}/releases/{generation}"
+    else:
+        old_root = new_root = public_root
+    with tempfile.TemporaryDirectory(prefix="hifld-portolan-unpublish-") as temporary:
+        root = Path(temporary)
+        _seed_release_bundle(storage, root, previous_pointer)
+        database = root / CATALOG_KEY
+        if not database.exists():
+            raise ValueError("Cannot unpublish without a published catalog SQLite.")
+        previous_database = (
+            None if use_release_pointer else storage.object_snapshot(CATALOG_KEY)
+        )
+        removed = remove_catalog_version(
+            database, version_path, catalog_generation=generation
+        )
+        levels = [("version", version_path)]
+        levels.append(("file", version_path.rsplit("/", 1)[0]))
+        levels.append(("dataset", f"{collection_slug}/{dataset_slug}"))
+        levels.append(("collection", collection_slug))
+        dropped = [path for level, path in levels if removed[level]]
+        dropped_documents = {
+            f"{path}/collection.json" if level == "version" else f"{path}/catalog.json"
+            for level, path in levels
+            if removed[level]
+        }
+        changed = _drop_navigation_links(root, dropped_documents, old_root)
+        if use_release_pointer:
+            for path in dropped:
+                for document in sorted((root / path).rglob("*")):
+                    if document.is_file() and _is_catalog_bundle_key(
+                        document.relative_to(root).as_posix()
+                    ):
+                        document.unlink()
+            _merge_and_rebase_release_documents(
+                root, {}, old_root, new_root, previous_release=previous_pointer is not None
+            )
+        root_href = f"{new_root}/catalog.json"
+        _sync_catalog_root_metadata(database, root, root_href)
+        validate_candidate_tree(root)
+        if use_release_pointer:
+            release_prefix = f"releases/{generation}"
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    storage.write_key_if_unchanged(
+                        f"{release_prefix}/{path.relative_to(root).as_posix()}",
+                        path.read_bytes(),
+                        None,
+                    )
+            database_bytes = database.read_bytes()
+            storage.write_key_if_unchanged(
+                RELEASE_POINTER_KEY,
+                ReleasePointer(
+                    generation=generation,
+                    catalog_key=f"{release_prefix}/{CATALOG_KEY}",
+                    root_key=f"{release_prefix}/catalog.json",
+                    sha256=hashlib.sha256(database_bytes).hexdigest(),
+                    size_bytes=len(database_bytes),
+                    published_at=_release_timestamp(),
+                ).to_bytes(),
+                pointer_snapshot,
+            )
+        else:
+            for relative_path in sorted(changed):
+                storage.write_key(relative_path, (root / relative_path).read_bytes())
+            storage.write_key_if_unchanged(
+                CATALOG_KEY, database.read_bytes(), previous_database
+            )
+    return {
+        "version_path": version_path,
+        "removed": removed,
+        "catalog_generation": generation,
+        "release_pointer": use_release_pointer,
+    }
+
+
+def unpublish_portolan_partition(
+    partition_key: str, published: PublishedStorageResource | None = None
+) -> dict[str, object]:
+    """Unpublish the version a publish partition key names, using deployment settings."""
+    storage = published or PublishedStorageResource.from_env()
+    identity = parse_publish_partition_identity(partition_key)
+    return unpublish_portolan_version(
+        identity.collection,
+        identity.dataset_slug,
+        identity.file_slug,
+        identity.version,
+        public_root=resolve_public_root(storage, DEFAULT_PUBLIC_ROOT),
+        published=storage,
+        use_release_pointer=use_release_pointer(),
+    )
+
+
+def _drop_navigation_links(
+    root: Path, dropped_documents: set[str], old_root: str
+) -> set[str]:
+    """Remove child and latest-version links to dropped documents; return edited paths."""
+    old_prefix = old_root.rstrip("/") + "/"
+    changed: set[str] = set()
+    for path in sorted(root.rglob("catalog.json")):
+        relative_path = path.relative_to(root).as_posix()
+        if relative_path in dropped_documents:
+            continue
+        document = json.loads(path.read_bytes())
+        links = document.get("links") if isinstance(document, dict) else None
+        if not isinstance(links, list):
+            continue
+
+        def target(href: str) -> str | None:
+            if href.startswith(old_prefix):
+                return href.removeprefix(old_prefix)
+            if urlsplit(href).scheme:
+                return None
+            return posixpath.normpath(posixpath.join(posixpath.dirname(relative_path), href))
+
+        kept = [
+            link
+            for link in links
+            if not (
+                isinstance(link, dict)
+                and link.get("rel") in {"child", "latest-version"}
+                and isinstance(link.get("href"), str)
+                and target(link["href"]) in dropped_documents
+            )
+        ]
+        if len(kept) == len(links):
+            continue
+        had_latest = any(
+            isinstance(link, dict) and link.get("rel") == "latest-version" for link in links
+        )
+        kept = [
+            link
+            for link in kept
+            if not (isinstance(link, dict) and link.get("rel") == "latest-version")
+        ]
+        if had_latest:
+            latest = _latest_version_link(
+                link["href"]
+                for link in kept
+                if isinstance(link, dict) and link.get("rel") == "child"
+            )
+            if latest is not None:
+                kept.append(latest)
+        document["links"] = kept
+        path.write_bytes((json.dumps(document, indent=2) + "\n").encode())
+        changed.add(relative_path)
+    return changed
 
 
 def _ensure_absolute_self_link(
