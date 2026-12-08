@@ -762,6 +762,61 @@ class ClimateRiskIndexTests(_CriTestCase):
         )
         self.assertFalse(any("/tasmin/" in (asset.relative_path or "") for asset in record.assets))
 
+    def test_mirrored_file_labels_override_shared_version_boilerplate(self):
+        raw_prefix = f"{FRI}/loca2/raw-daily/{CLIMATE_VERSION}"
+        self.fri.catalog("loca2", "raw-daily", [CLIMATE_VERSION], CLIMATE_VERSION)
+        self.fri.write(f"{raw_prefix}/collection.json", {"title": "LOCA2 raw daily inputs"})
+        self.fri.write(f"{raw_prefix}/netcdf/tasmin.nc", b"\x89HDF\r\n\x1a\n" + b"\0" * 64)
+        boilerplate = {
+            "title": "LOCA2 minimum temperature",
+            "description": "County Future Risk Index reconstructed from FEMA's archive.",
+        }
+        for file, mode, title, description in (
+            (
+                "raw-daily",
+                cri.REFERENCED,
+                "LOCA2 daily minimum temperature — raw daily NetCDF",
+                "Raw daily minimum-temperature source NetCDF files.",
+            ),
+            (
+                "prepared-histograms",
+                cri.COPIED,
+                "LOCA2 daily minimum temperature — prepared histograms",
+                "Temperature histograms prepared from the raw daily inputs (Zarr).",
+            ),
+        ):
+            with self.subTest(file=file):
+                self.fri.write(
+                    f"{FRI}/loca2/{file}/catalog.json",
+                    {
+                        "title": title,
+                        "description": description,
+                        "links": [{"rel": "latest-version", "href": f"{CLIMATE_VERSION}/collection.json"}],
+                    },
+                )
+                source_key = f"{FRI}/loca2/{file}/{CLIMATE_VERSION}/metadata/source_manifest.json"
+                self.fri.write(source_key, boilerplate)
+                original = (self.fri.root / source_key).read_bytes()
+                self.mirror("loca2", file, storage_mode=mode)
+                self.catalog_and_promote("loca2", file, CLIMATE_VERSION)
+                request, record = self.portolan_record("loca2", file, CLIMATE_VERSION)
+                self.assertEqual((record.title, record.description), (title, description))
+                portolan_workflow._publish_catalog((record,), request, self.published)
+                self.assertEqual((self.fri.root / source_key).read_bytes(), original)
+                staged_source = self.staged("loca2", file, CLIMATE_VERSION) / "metadata/source_manifest.json"
+                self.assertEqual(staged_source.read_bytes(), original)
+
+    def test_mirrored_file_labels_fall_back_when_file_catalog_has_no_text(self):
+        self.fri.write(
+            f"{FRI}/landfire/landfire/catalog.json",
+            {"links": [{"rel": "latest-version", "href": f"{CLIMATE_VERSION}/collection.json"}]},
+        )
+        self.mirror("landfire", "landfire")
+        self.catalog_and_promote("landfire", "landfire", CLIMATE_VERSION)
+        _request, record = self.portolan_record("landfire", "landfire", CLIMATE_VERSION)
+        self.assertEqual(record.title, "LANDFIRE fuel models")
+        self.assertEqual(record.description, "LANDFIRE FBFM40 tiles.")
+
     def test_fanned_out_preview_directories_are_one_asset_each(self):
         self.mirror("fri", "tracts")
         self.catalog_and_promote("fri", "tracts", OUTPUT_VERSION)
