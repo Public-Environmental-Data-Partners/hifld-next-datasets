@@ -15,11 +15,13 @@ import os
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
+from urllib.parse import unquote, urlparse
 
+from google.cloud import storage as gcs_storage
 from PIL import Image
 
 from dagster_hifld.partitions import SEMVER_VERSION_RE, TIMESTAMP_VERSION_RE
-from dagster_hifld.resources import StagingStorageResource
+from dagster_hifld.resources import StagingStorageResource, _gcs_client
 
 MIRROR_MANIFEST_PATH = "metadata/mirror_manifest.json"
 UPSTREAM_STATUS_PATH = "metadata/upstream_status.json"
@@ -35,6 +37,7 @@ HIFLD_MANAGED_VERSION_PATHS = frozenset(
 ARCHIVE_ONLY_SKIP_REASON = "archive_only_version"
 ALLOW_UNPUBLISHABLE_ENV = "HIFLD_PUBLISH_UNPUBLISHABLE_MIRRORS"
 ARCHIVE_HEADER_SAMPLE_LIMIT = 25
+UPSTREAM_STORAGE = "upstream"
 _HEADER_READ_BYTES = 1024 * 1024
 _ZARR_METADATA_FILES = (".zmetadata", "zarr.json")
 
@@ -126,6 +129,32 @@ def require_publishable_mirror(
         )
 
 
+def is_upstream_object(item: Mapping[str, Any]) -> bool:
+    """Whether a mirror-manifest object stays in the upstream bucket."""
+    return item.get("storage") == UPSTREAM_STORAGE
+
+
+def read_upstream_range(source: Mapping[str, Any], item: Mapping[str, Any], length: int) -> bytes:
+    """Read the first bytes of a referenced object at its recorded generation."""
+    uri = str(item["source_uri"])
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        with Path(unquote(parsed.path)).open("rb") as handle:
+            return handle.read(length)
+    if parsed.scheme != "gs":
+        raise ValueError(f"Unsupported upstream URI: {uri}")
+    client = (
+        gcs_storage.Client.create_anonymous_client()
+        if source.get("anonymous", True)
+        else _gcs_client()
+    )
+    generation = item.get("generation")
+    blob = client.bucket(parsed.netloc).blob(
+        parsed.path.lstrip("/"), generation=int(generation) if generation else None
+    )
+    return blob.download_as_bytes(start=0, end=max(length, 1) - 1)
+
+
 def archive_format(relative_path: str) -> str:
     parts = PurePosixPath(relative_path).parts
     if any(part.lower().endswith(".zarr") for part in parts[:-1]):
@@ -157,12 +186,19 @@ def archive_quality_manifest(
     mirror_manifest: Mapping[str, Any],
     sizes: Mapping[str, int],
 ) -> dict[str, Any]:
-    """Inventory a mirrored file archive and read cheap format headers."""
+    """Inventory a mirrored file archive and read cheap format headers.
+
+    Objects stored in HIFLD must be present with their recorded sizes. Objects
+    referenced in the upstream bucket are read there with range requests.
+    """
     objects = [item for item in mirror_manifest.get("objects", []) if isinstance(item, dict)]
-    missing = sorted(item["path"] for item in objects if item.get("path") not in sizes)
+    by_path = {str(item.get("path")): item for item in objects}
+    stored = [item for item in objects if not is_upstream_object(item)]
+    referenced = [item for item in objects if is_upstream_object(item)]
+    missing = sorted(item["path"] for item in stored if item.get("path") not in sizes)
     size_mismatches = sorted(
         item["path"]
-        for item in objects
+        for item in stored
         if item.get("path") in sizes and sizes[item["path"]] != item.get("size")
     )
     formats: dict[str, dict[str, int]] = {}
@@ -174,11 +210,22 @@ def archive_quality_manifest(
         entry["total_bytes"] += int(item.get("size") or 0)
         top_level[path.split("/", 1)[0] if "/" in path else "<root>"] += 1
 
-    def read_range(path: str, length: int) -> bytes:
-        key = staging.build_target_location(dataset_slug, file_slug, version, path)
-        return staging.read_key_range(key, 0, min(length, sizes[path]))
+    object_sizes = {path: int(item.get("size") or 0) for path, item in by_path.items()}
+    source = mirror_manifest.get("source") or {}
 
-    present = [str(item["path"]) for item in objects if item.get("path") in sizes]
+    def read_range(path: str, length: int) -> bytes:
+        item = by_path[path]
+        length = min(length, object_sizes[path])
+        if is_upstream_object(item):
+            return read_upstream_range(source, item, length)
+        key = staging.build_target_location(dataset_slug, file_slug, version, path)
+        return staging.read_key_range(key, 0, length)
+
+    present = [
+        str(item["path"])
+        for item in objects
+        if is_upstream_object(item) or item.get("path") in sizes
+    ]
     details: dict[str, list[dict[str, Any]]] = {}
     zarr_roots = sorted(
         {
@@ -189,7 +236,9 @@ def archive_quality_manifest(
         }
     )
     for root in zarr_roots[:ARCHIVE_HEADER_SAMPLE_LIMIT]:
-        details.setdefault("zarr", []).append(_zarr_store_details(root, present, read_range, sizes))
+        details.setdefault("zarr", []).append(
+            _zarr_store_details(root, present, read_range, object_sizes)
+        )
     for format_name, reader in (("netcdf", _netcdf_details), ("geotiff", _geotiff_details)):
         paths = [path for path in present if archive_format(path) == format_name]
         for path in paths[:ARCHIVE_HEADER_SAMPLE_LIMIT]:
@@ -204,6 +253,7 @@ def archive_quality_manifest(
     return {
         "version": "v1",
         "catalog_mode": "archive",
+        "storage_mode": mirror_manifest.get("storage_mode", "copied"),
         "spatial_status": "archive_only",
         "feature_count": None,
         "bounds": bounds,
@@ -215,6 +265,8 @@ def archive_quality_manifest(
         "columns_hash": hashlib.sha256(b"[]").hexdigest(),
         "file_count": file_count,
         "total_bytes": sum(int(item.get("size") or 0) for item in objects),
+        "referenced_file_count": len(referenced),
+        "referenced_bytes": sum(int(item.get("size") or 0) for item in referenced),
         "formats": dict(sorted(formats.items())),
         "top_level_paths": dict(sorted(top_level.items())),
         "header_sample_limit": ARCHIVE_HEADER_SAMPLE_LIMIT,

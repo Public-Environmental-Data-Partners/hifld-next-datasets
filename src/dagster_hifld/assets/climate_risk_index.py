@@ -2,16 +2,22 @@
 
 FRI publishes immutable versions under
 `{FRI_RESULTS_PREFIX}/{dataset}/{file}/{vYYYYMMDDTHHMMSSZ}/` in a public GCS
-bucket. Each ingest asset below copies exactly one FRI version of one
-dataset/file pair into staging at
-`climate-risk-index/{dataset}/{file}/{version}/<same relative path>`, keeping
-FRI's version ID as the HIFLD version and partition key.
+bucket. Each ingest asset below mirrors exactly one FRI version of one
+dataset/file pair to `climate-risk-index/{dataset}/{file}/{version}/`, keeping
+FRI's relative paths and version ID as the HIFLD version and partition key.
+
+Storage is hybrid, chosen per pair and recorded per version:
+
+- ``copied`` (risk outputs, baselines, boundaries; about 2 GB): every object is
+  copied into staging with GCS server-side rewrites.
+- ``referenced`` (climate sources; about 197 GB): only FRI's version-root
+  documents and ``metadata/`` files are copied. Data objects stay in FRI's
+  bucket and are recorded with their URI, generation and checksums.
 
 Copies are idempotent and immutable: identical staged objects are skipped and a
-differing staged object fails the run. GCS staging uses server-side rewrites,
-so climate sources of 100+ GB never pass through the worker. The ingest writes
+differing staged object fails the run. The ingest writes
 `metadata/mirror_manifest.json` last; catalog and publish treat that file as
-the marker of a complete mirrored version.
+the marker of a complete mirrored version and read its ``storage_mode``.
 """
 
 import json
@@ -21,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from dagster import AssetKey, Config, MetadataValue, Output, asset
 from google.api_core.exceptions import NotFound
@@ -57,23 +64,37 @@ DEFAULT_FRI_RESULTS_BUCKET = "future-risk-index-results"
 DEFAULT_FRI_RESULTS_PREFIX = "future-risk-index"
 FRI_RELEASES_PREFIX = "_releases"
 DEFAULT_FRI_COPY_WORKERS = 16
+DEFAULT_FRI_RESULTS_STORAGE_SLUG = "gcp-future-risk-index-results"
+COPIED = "copied"
+REFERENCED = "referenced"
+REFERENCED_COPY_MAX_BYTES = 5 * 1024 * 1024
 
-# (dataset_slug, file_slug, description) in FRI's own naming.
+# (dataset_slug, file_slug, storage mode, description) in FRI's own naming.
 FRI_DATASET_FILES = (
-    ("fri", "counties", "Future Risk Index results for counties (output)."),
-    ("fri", "tracts", "Future Risk Index results for census tracts (output)."),
-    ("nri", "counties", "FEMA National Risk Index county baseline used by FRI."),
-    ("nri", "tracts", "FEMA National Risk Index tract baseline used by FRI."),
-    ("census-boundaries", "counties", "Census county boundaries used by FRI."),
-    ("census-boundaries", "tracts", "Census tract boundaries used by FRI."),
-    ("loca2", "loca2", "LOCA2 downscaled climate inputs (NetCDF and Zarr)."),
-    ("nex-gddp-cmip6", "nex-gddp-cmip6", "NASA NEX-GDDP-CMIP6 climate inputs (NetCDF and Zarr)."),
-    ("nex-gddp-fwi", "nex-gddp-fwi", "NASA NEX-GDDP fire weather index inputs (NetCDF and Zarr)."),
-    ("landfire", "landfire", "LANDFIRE fuel model rasters (GeoTIFF)."),
+    ("fri", "counties", COPIED, "Future Risk Index results for counties (output)."),
+    ("fri", "tracts", COPIED, "Future Risk Index results for census tracts (output)."),
+    ("nri", "counties", COPIED, "FEMA National Risk Index county baseline used by FRI."),
+    ("nri", "tracts", COPIED, "FEMA National Risk Index tract baseline used by FRI."),
+    ("census-boundaries", "counties", COPIED, "Census county boundaries used by FRI."),
+    ("census-boundaries", "tracts", COPIED, "Census tract boundaries used by FRI."),
+    ("loca2", "loca2", REFERENCED, "LOCA2 downscaled climate inputs (NetCDF and Zarr)."),
+    (
+        "nex-gddp-cmip6",
+        "nex-gddp-cmip6",
+        REFERENCED,
+        "NASA NEX-GDDP-CMIP6 climate inputs (NetCDF and Zarr).",
+    ),
+    (
+        "nex-gddp-fwi",
+        "nex-gddp-fwi",
+        REFERENCED,
+        "NASA NEX-GDDP fire weather index inputs (NetCDF and Zarr).",
+    ),
+    ("landfire", "landfire", REFERENCED, "LANDFIRE fuel model rasters (GeoTIFF)."),
 )
 CLIMATE_RISK_INDEX_DATASET_FILE_PAIRS = [
     (CLIMATE_RISK_INDEX_COLLECTION, dataset_slug, file_slug)
-    for dataset_slug, file_slug, _description in FRI_DATASET_FILES
+    for dataset_slug, file_slug, _mode, _description in FRI_DATASET_FILES
 ]
 
 
@@ -84,6 +105,7 @@ class FriSource:
     storage: StagingStorageResource
     prefix: str = DEFAULT_FRI_RESULTS_PREFIX
     anonymous: bool = True
+    storage_slug: str = DEFAULT_FRI_RESULTS_STORAGE_SLUG
 
     @classmethod
     def from_env(cls) -> "FriSource":
@@ -92,6 +114,9 @@ class FriSource:
             storage=StagingStorageResource(bucket=bucket, use_local=False),
             prefix=os.environ.get("FRI_RESULTS_PREFIX", DEFAULT_FRI_RESULTS_PREFIX).strip("/"),
             anonymous=os.environ.get("FRI_RESULTS_ANONYMOUS", "1") != "0",
+            storage_slug=os.environ.get(
+                "FRI_RESULTS_STORAGE_SLUG", DEFAULT_FRI_RESULTS_STORAGE_SLUG
+            ),
         )
 
     @property
@@ -106,10 +131,14 @@ class FriSource:
             return (Path(self.storage.local_dir).resolve() / key).as_uri()
         return f"gs://{self.storage.bucket}/{key}"
 
-    def https_url(self, key: str) -> str:
+    @property
+    def public_base_url(self) -> str:
         if self.is_local:
-            return self.uri(key)
-        return f"https://storage.googleapis.com/{self.storage.bucket}/{key}"
+            return Path(self.storage.local_dir).resolve().as_uri()
+        return f"https://storage.googleapis.com/{self.storage.bucket}"
+
+    def https_url(self, key: str) -> str:
+        return f"{self.public_base_url}/{quote(key, safe='/')}"
 
     def _client(self) -> gcs_storage.Client:
         return gcs_storage.Client.create_anonymous_client() if self.anonymous else _gcs_client()
@@ -213,16 +242,20 @@ def resolve_fri_version(
     return version, resolved_from
 
 
+def read_fri_release(source: FriSource, version: str) -> dict[str, Any] | None:
+    return source.read_json(f"{FRI_RELEASES_PREFIX}/{version}.json")
+
+
 def fri_upstream_status(
     source: FriSource,
     dataset_slug: str,
     file_slug: str,
     version: str,
     collection: dict[str, Any] | None,
+    release: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Summarize whether FRI has released this version for publication."""
     release_key = f"{FRI_RELEASES_PREFIX}/{version}.json"
-    release = source.read_json(release_key)
     version_prefix = source.key(dataset_slug, file_slug, version) + "/"
     in_release = bool(release) and any(
         str(path).startswith(version_prefix) for path in (release.get("files") or {})
@@ -268,6 +301,23 @@ def _json_bytes(document: Any) -> bytes:
     return (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def stored_in_hifld(relative: str, size: int, storage_mode: str) -> bool:
+    """Referenced versions copy only small version documents and metadata."""
+    if storage_mode == COPIED:
+        return True
+    return ("/" not in relative or relative.startswith("metadata/")) and (
+        size <= REFERENCED_COPY_MAX_BYTES
+    )
+
+
+def _release_sha256(release: dict[str, Any] | None, snapshot: StorageObjectSnapshot) -> str | None:
+    entry = ((release or {}).get("files") or {}).get(snapshot.key)
+    if isinstance(entry, dict) and entry.get("bytes") == snapshot.size:
+        sha256 = entry.get("sha256")
+        return sha256 if isinstance(sha256, str) else None
+    return None
+
+
 def mirror_fri_version(
     source: FriSource,
     staging: StagingStorageResource,
@@ -275,9 +325,12 @@ def mirror_fri_version(
     file_slug: str,
     version: str | None = None,
     *,
+    storage_mode: str = COPIED,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Copy one FRI version into climate-risk-index staging, verbatim and immutably."""
+    """Mirror one FRI version into climate-risk-index staging, verbatim and immutably."""
+    if storage_mode not in {COPIED, REFERENCED}:
+        raise ValueError(f"Unknown storage mode: {storage_mode}")
     if staging._uses_s3():
         raise ValueError("Climate Risk Index mirroring supports GCS or local staging only.")
     staging = staging.model_copy(update={"prefix": CLIMATE_RISK_INDEX_COLLECTION})
@@ -293,6 +346,9 @@ def mirror_fri_version(
             raise ValueError(f"FRI object collides with a HIFLD-managed path: {relative}")
         objects.append((relative, snapshot))
     objects.sort(key=lambda item: item[0])
+    staged_objects = [
+        item for item in objects if stored_in_hifld(item[0], item[1].size, storage_mode)
+    ]
 
     def target(relative: str) -> str:
         return staging.build_target_location(dataset_slug, file_slug, version, relative)
@@ -301,14 +357,16 @@ def mirror_fri_version(
         1,
         min(
             max_workers or int(os.environ.get("FRI_COPY_WORKERS", DEFAULT_FRI_COPY_WORKERS)),
-            len(objects),
+            len(staged_objects) or 1,
         ),
     )
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        existing = list(pool.map(lambda item: staging.object_snapshot(target(item[0])), objects))
+        existing = list(
+            pool.map(lambda item: staging.object_snapshot(target(item[0])), staged_objects)
+        )
     conflicts = [
         relative
-        for (relative, snapshot), current in zip(objects, existing, strict=True)
+        for (relative, snapshot), current in zip(staged_objects, existing, strict=True)
         if current is not None and not snapshots_content_match(snapshot, current)
     ]
     if conflicts:
@@ -317,7 +375,7 @@ def mirror_fri_version(
             f"refusing to overwrite: {', '.join(conflicts[:10])}"
         )
     pending = [
-        item for item, current in zip(objects, existing, strict=True) if current is None
+        item for item, current in zip(staged_objects, existing, strict=True) if current is None
     ]
 
     def copy(item: tuple[str, StorageObjectSnapshot]) -> None:
@@ -330,9 +388,12 @@ def mirror_fri_version(
         list(pool.map(copy, pending))
 
     relatives = {relative for relative, _snapshot in objects}
+    staged_relatives = {relative for relative, _snapshot in staged_objects}
     collection = source.read_json(f"{version_key}/collection.json")
+    release = read_fri_release(source, version)
     generated: list[str] = []
     if "metadata/source_manifest.json" not in relatives and collection is not None:
+        # Absent upstream, so no referenced object can share this path.
         write_immutable_object(
             staging,
             target("metadata/source_manifest.json"),
@@ -368,7 +429,7 @@ def mirror_fri_version(
             }
         ],
     )
-    status = fri_upstream_status(source, dataset_slug, file_slug, version, collection)
+    status = fri_upstream_status(source, dataset_slug, file_slug, version, collection, release)
     staging.write_key(target(UPSTREAM_STATUS_PATH), _json_bytes(status))
 
     manifest = {
@@ -377,9 +438,13 @@ def mirror_fri_version(
         "dataset_slug": dataset_slug,
         "file_slug": file_slug,
         "version": version,
+        "storage_mode": storage_mode,
         "source": {
             "version_uri": f"{source.uri(version_key)}/",
             "catalog_uri": source.uri(source.key(dataset_slug, file_slug, "catalog.json")),
+            "public_base_url": source.public_base_url,
+            "storage_slug": source.storage_slug,
+            "anonymous": source.anonymous,
         },
         "object_count": len(objects),
         "total_bytes": sum(snapshot.size for _relative, snapshot in objects),
@@ -387,10 +452,14 @@ def mirror_fri_version(
         "objects": [
             {
                 "path": relative,
+                "storage": "hifld" if relative in staged_relatives else "upstream",
+                "object_key": snapshot.key,
                 "source_uri": source.uri(snapshot.key),
+                "href": source.https_url(snapshot.key),
                 "generation": snapshot.generation,
                 "md5": snapshot.md5,
                 "crc32c": snapshot.crc32c,
+                "sha256": _release_sha256(release, snapshot),
                 "size": snapshot.size,
             }
             for relative, snapshot in objects
@@ -403,12 +472,16 @@ def mirror_fri_version(
         "file_slug": file_slug,
         "version": version,
         "resolved_from": resolved_from,
+        "storage_mode": storage_mode,
         "source_uri": f"{source.uri(version_key)}/",
         "object_count": len(objects),
         "total_bytes": manifest["total_bytes"],
         "copied_count": len(pending),
         "copied_bytes": sum(snapshot.size for _relative, snapshot in pending),
-        "skipped_count": len(objects) - len(pending),
+        "skipped_count": len(staged_objects) - len(pending),
+        "referenced_count": len(objects) - len(staged_objects),
+        "referenced_bytes": sum(snapshot.size for _relative, snapshot in objects)
+        - sum(snapshot.size for _relative, snapshot in staged_objects),
         "upstream_publishable": status["publishable"],
         "upstream_publication_status": status["publication_status"],
         "partition_key": build_publish_partition_key(
@@ -423,12 +496,19 @@ class FriIngestConfig(Config):
     version: str | None = None
 
 
-def _make_fri_ingest_asset(dataset_slug: str, file_slug: str, description: str):
+def _make_fri_ingest_asset(
+    dataset_slug: str, file_slug: str, storage_mode: str, description: str
+):
     def compute_fn(
         context, config: FriIngestConfig, staging_storage: StagingStorageResource
     ) -> Output[dict]:
         result = mirror_fri_version(
-            FriSource.from_env(), staging_storage, dataset_slug, file_slug, config.version
+            FriSource.from_env(),
+            staging_storage,
+            dataset_slug,
+            file_slug,
+            config.version,
+            storage_mode=storage_mode,
         )
         partition_key = result["partition_key"]
         if not context.instance.has_dynamic_partition(PUBLISH_PARTITION_NAME, partition_key):
@@ -455,12 +535,13 @@ def _make_fri_ingest_asset(dataset_slug: str, file_slug: str, description: str):
         compute_kind="gcs",
         description=(
             f"{CLIMATE_RISK_INDEX_TITLE}: {description} Mirrors one FRI version "
-            f"(default: FRI's latest-version link) from gs://{DEFAULT_FRI_RESULTS_BUCKET}."
+            f"(default: FRI's latest-version link) from gs://{DEFAULT_FRI_RESULTS_BUCKET}; "
+            f"storage mode: {storage_mode}."
         ),
     )(compute_fn)
 
 
 climate_risk_index_ingest_assets = [
-    _make_fri_ingest_asset(dataset_slug, file_slug, description)
-    for dataset_slug, file_slug, description in FRI_DATASET_FILES
+    _make_fri_ingest_asset(dataset_slug, file_slug, storage_mode, description)
+    for dataset_slug, file_slug, storage_mode, description in FRI_DATASET_FILES
 ]
