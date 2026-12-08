@@ -5,9 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import geopandas as gpd
+import pandas as pd
 from dagster import AssetKey, DagsterInstance, build_sensor_context
 from PIL import Image, TiffImagePlugin, TiffTags
 from shapely.geometry import Polygon
@@ -16,7 +17,7 @@ from dagster_hifld.assets import climate_risk_index as cri
 from dagster_hifld.assets import publish as publish_module
 from dagster_hifld.assets.portolan import publish_portolan_catalog
 from dagster_hifld.assets.supported_assets import SUPPORTED_COLLECTION_DATASET_FILE_PAIRS
-from dagster_hifld.catalog import summarize_staged_catalog
+from dagster_hifld.catalog import summarize_staged_catalog, write_catalog_metadata
 from dagster_hifld.definitions import (
     _iter_staged_version_paths,
     _iter_validated_gcs_staged_versions,
@@ -29,7 +30,8 @@ from dagster_hifld.mirrored_versions import (
     UPSTREAM_STATUS_PATH,
 )
 from dagster_hifld.partitions import PUBLISH_PARTITION_NAME, parse_publish_partition_identity
-from dagster_hifld.source_manifest import load_resolved_source_manifest
+from dagster_hifld.portolan import workflow as portolan_workflow
+from dagster_hifld.source_manifest import load_resolved_source_manifest, snapshot_source_metadata
 from dagster_hifld.resources import (
     PublishedStorageResource,
     StagingStorageResource,
@@ -108,7 +110,7 @@ class FriFixture:
         fixture.catalog("landfire", "landfire", [CLIMATE_VERSION], CLIMATE_VERSION)
         prefix = f"{FRI}/landfire/landfire/{CLIMATE_VERSION}"
         fixture.write(f"{prefix}/collection.json", {"title": "LANDFIRE", "fri:publication_status": "candidate"})
-        fixture.write(f"{prefix}/metadata/source_manifest.json", {"title": "LANDFIRE fuel models", "publishable": True})
+        fixture.write(f"{prefix}/metadata/source_manifest.json", {"title": "LANDFIRE fuel models", "description": "LANDFIRE FBFM40 tiles.", "publishable": True})
         fixture.write(f"{prefix}/geotiff/tile.tiff", _geotiff_bytes())
         fixture.write(f"{prefix}/netcdf/tas.nc", b"\x89HDF\r\n\x1a\n" + b"\0" * 64)
         fixture.write(
@@ -122,9 +124,36 @@ class FriFixture:
             },
         )
         fixture.write(f"{prefix}/zarr/tas.zarr/tas/0.0", b"chunk")
+        tiff_size = len(_geotiff_bytes())
         fixture.write(
             f"_releases/{CLIMATE_VERSION}.json",
-            {"publishable": True, "files": {f"{prefix}/collection.json": {}}},
+            {
+                "publishable": True,
+                "files": {
+                    f"{prefix}/collection.json": {},
+                    f"{prefix}/geotiff/tile.tiff": {"sha256": "ab" * 32, "bytes": tiff_size},
+                },
+            },
+        )
+        fixture.catalog("nri", "counties", [OUTPUT_VERSION], OUTPUT_VERSION)
+        nri = root / FRI / "nri" / "counties" / OUTPUT_VERSION
+        nri.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"NRI_ID": ["C01001", "C01003"], "RISK_SCORE": [1.5, 2.5]}).to_parquet(
+            nri / "baseline.parquet"
+        )
+        fixture.write(f"{FRI}/nri/counties/{OUTPUT_VERSION}/collection.json", {"title": "FEMA NRI - counties", "description": "NRI county baseline."})
+        fixture.write(f"{FRI}/nri/counties/{OUTPUT_VERSION}/NRI_Table_Counties.zip", b"zip")
+        fixture.catalog("census-boundaries", "counties", [OUTPUT_VERSION], OUTPUT_VERSION)
+        census = root / FRI / "census-boundaries" / "counties" / OUTPUT_VERSION
+        census.mkdir(parents=True, exist_ok=True)
+        gpd.GeoDataFrame(
+            {"STCOFIPS": ["01001"]},
+            geometry=[Polygon([(0, 0), (1, 0), (1, 1)])],
+            crs="EPSG:4326",
+        ).to_parquet(census / "geometry.parquet")
+        fixture.write(
+            f"{FRI}/census-boundaries/counties/{OUTPUT_VERSION}/collection.json",
+            {"title": "Census county boundaries", "description": "County polygons."},
         )
         fixture.write(
             f"_releases/{OUTPUT_VERSION}.json",
@@ -148,8 +177,46 @@ class ClimateRiskIndexTests(unittest.TestCase):
     def staged(self, dataset: str, file: str, version: str) -> Path:
         return self.tmp / "staging" / COLLECTION / dataset / file / version
 
-    def mirror(self, dataset="fri", file="counties", version=None):
-        return cri.mirror_fri_version(self.fri.source, self.staging, dataset, file, version)
+    def mirror(self, dataset="fri", file="counties", version=None, storage_mode=cri.COPIED):
+        return cri.mirror_fri_version(
+            self.fri.source, self.staging, dataset, file, version, storage_mode=storage_mode
+        )
+
+    def catalog_and_promote(self, dataset: str, file: str, version: str) -> None:
+        metadata = load_resolved_source_manifest(self.scoped, dataset, file, version).metadata
+        summary = summarize_staged_catalog(
+            self.scoped, dataset, file, version, dataset, source_metadata=metadata
+        )
+        write_catalog_metadata(
+            self.scoped,
+            dataset_slug=dataset,
+            file_slug=file,
+            version=version,
+            quality_dict=summary.quality_manifest,
+            dictionary_dict=summary.data_dictionary,
+        )
+        snapshot_source_metadata(self.scoped, dataset, file, version)
+        publish_module._copy_or_generate_geopackage(self.scoped, dataset, file, version)
+        published = self.published.model_copy(update={"prefix": COLLECTION})
+        with patch.dict(os.environ, {ALLOW_UNPUBLISHABLE_ENV: "1"}):
+            publish_module._copy_version_files(self.scoped, published, dataset, file, version)
+
+    def portolan_record(self, dataset: str, file: str, version: str):
+        request = portolan_workflow.PortolanPublishRequest(
+            collection_slug=COLLECTION,
+            dataset_slug=dataset,
+            file_slug=file,
+            version=version,
+            title="",
+            description="",
+            provider="",
+            public_root="https://storage.googleapis.com/hifld-test-published",
+            storage_slug="gcp-test-published",
+        )
+        record = portolan_workflow._prepare_portolan_record(
+            request, self.staging, self.published, convert=False, promote=False
+        )
+        return request, record
 
     def test_latest_version_link_is_the_default_and_explicit_versions_must_be_listed(self):
         self.assertEqual(
@@ -425,6 +492,137 @@ class ClimateRiskIndexTests(unittest.TestCase):
         self.assertFalse(request.archive_public_domain)
         self.assertEqual(request.resolved_license, ("other", None))
         self.assertEqual(publish.call_args.kwargs["staging"].prefix, COLLECTION)
+
+
+    def test_referenced_ingest_copies_metadata_but_no_data_objects(self):
+        result = self.mirror("landfire", "landfire", storage_mode=cri.REFERENCED)
+
+        version_dir = self.staged("landfire", "landfire", CLIMATE_VERSION)
+        staged = sorted(
+            path.relative_to(version_dir).as_posix()
+            for path in version_dir.rglob("*")
+            if path.is_file()
+        )
+        self.assertEqual(
+            staged,
+            [
+                "collection.json",
+                MIRROR_MANIFEST_PATH,
+                "metadata/source_manifest.json",
+                UPSTREAM_STATUS_PATH,
+            ],
+        )
+        self.assertEqual((result["copied_count"], result["referenced_count"]), (2, 4))
+        manifest = json.loads((version_dir / MIRROR_MANIFEST_PATH).read_text())
+        self.assertEqual(manifest["storage_mode"], cri.REFERENCED)
+        self.assertEqual(manifest["source"]["storage_slug"], "gcp-future-risk-index-results")
+        storage = {item["path"]: item["storage"] for item in manifest["objects"]}
+        self.assertEqual(storage["geotiff/tile.tiff"], "upstream")
+        self.assertEqual(storage["zarr/tas.zarr/.zmetadata"], "upstream")
+        self.assertEqual(storage["metadata/source_manifest.json"], "hifld")
+        tile = next(item for item in manifest["objects"] if item["path"] == "geotiff/tile.tiff")
+        self.assertEqual(tile["sha256"], "ab" * 32)
+        self.assertTrue(tile["generation"] and tile["md5"] and tile["crc32c"])
+        self.assertEqual(self.mirror("landfire", "landfire", storage_mode=cri.REFERENCED)["copied_count"], 0)
+
+    def test_referenced_catalog_reads_headers_from_upstream_with_range_reads(self):
+        self.mirror("landfire", "landfire", storage_mode=cri.REFERENCED)
+        source_dir = self.tmp / "fri-bucket" / FRI / "landfire" / "landfire" / CLIMATE_VERSION
+        calls = []
+
+        def fake_range(source, item, length):
+            calls.append((item["path"], length))
+            return (source_dir / item["path"]).read_bytes()[:length]
+
+        with patch("dagster_hifld.mirrored_versions.read_upstream_range", side_effect=fake_range):
+            quality = summarize_staged_catalog(
+                self.scoped, "landfire", "landfire", CLIMATE_VERSION, "landfire"
+            ).quality_manifest
+
+        self.assertEqual(
+            sorted(path for path, _length in calls),
+            ["geotiff/tile.tiff", "netcdf/tas.nc", "zarr/tas.zarr/.zmetadata"],
+        )
+        self.assertTrue(all(length <= 1024 * 1024 for _path, length in calls))
+        self.assertEqual(quality["storage_mode"], cri.REFERENCED)
+        self.assertTrue(quality["quality_check_passed"])
+        self.assertEqual((quality["referenced_file_count"], quality["file_count"]), (4, 6))
+        self.assertEqual(quality["file_details"]["geotiff"][0]["crs"], "EPSG:5070")
+
+    def test_referenced_publish_copies_only_hifld_owned_files(self):
+        self.mirror("landfire", "landfire", storage_mode=cri.REFERENCED)
+        self.catalog_and_promote("landfire", "landfire", CLIMATE_VERSION)
+        published_dir = self.tmp / "published" / COLLECTION / "landfire/landfire" / CLIMATE_VERSION
+        published = sorted(
+            path.relative_to(published_dir).as_posix()
+            for path in published_dir.rglob("*")
+            if path.is_file()
+        )
+        self.assertFalse(any(path.startswith(("geotiff/", "netcdf/", "zarr/")) for path in published))
+        self.assertIn(MIRROR_MANIFEST_PATH, published)
+        self.assertIn("metadata/quality_manifest.json", published)
+
+    def test_portolan_record_uses_upstream_canonical_location_for_referenced_objects(self):
+        with patch.object(
+            cri.FriSource,
+            "public_base_url",
+            new_callable=PropertyMock,
+            return_value="https://storage.googleapis.com/future-risk-index-results",
+        ):
+            self.mirror("landfire", "landfire", storage_mode=cri.REFERENCED)
+        self.catalog_and_promote("landfire", "landfire", CLIMATE_VERSION)
+        manifest = json.loads(
+            (self.staged("landfire", "landfire", CLIMATE_VERSION) / MIRROR_MANIFEST_PATH).read_text()
+        )
+        generations = {item["path"]: item["generation"] for item in manifest["objects"]}
+
+        _request, record = self.portolan_record("landfire", "landfire", CLIMATE_VERSION)
+
+        self.assertEqual((record.spatial_status, record.feature_count), ("non_spatial_source", 0))
+        upstream = {asset.relative_path: asset for asset in record.assets if asset.storage_slug == "gcp-future-risk-index-results"}
+        self.assertEqual(sorted(upstream), ["geotiff/tile.tiff", "netcdf/tas.nc", "zarr/tas.zarr"])
+        tile = upstream["geotiff/tile.tiff"]
+        self.assertEqual(
+            tile.href,
+            "https://storage.googleapis.com/future-risk-index-results/"
+            f"{FRI}/landfire/landfire/{CLIMATE_VERSION}/geotiff/tile.tiff",
+        )
+        self.assertEqual(tile.storage_revision, generations["geotiff/tile.tiff"])
+        self.assertEqual(tile.sha256, "ab" * 32)
+        self.assertIsNone(upstream["netcdf/tas.nc"].sha256)
+        store = upstream["zarr/tas.zarr"]
+        self.assertTrue(store.href.endswith(f"/landfire/landfire/{CLIMATE_VERSION}/zarr/tas.zarr/"))
+        self.assertEqual(store.media_type, "application/vnd+zarr")
+        hifld_owned = [asset for asset in record.assets if asset.storage_slug == "gcp-test-published"]
+        self.assertTrue(hifld_owned)
+        self.assertTrue(all(asset.href.startswith("https://storage.googleapis.com/hifld-test-published/") for asset in hifld_owned))
+
+    def test_portolan_publishes_records_for_tabular_root_geoparquet_and_archive_versions(self):
+        cases = (
+            ("nri", "counties", OUTPUT_VERSION, cri.COPIED, "non_spatial_source", 2),
+            ("census-boundaries", "counties", OUTPUT_VERSION, cri.COPIED, "spatial", 1),
+            ("landfire", "landfire", CLIMATE_VERSION, cri.REFERENCED, "non_spatial_source", 0),
+            ("fri", "counties", OUTPUT_VERSION, cri.COPIED, "spatial", 2),
+        )
+        for dataset, file, version, mode, status, features in cases:
+            self.mirror(dataset, file, storage_mode=mode)
+            self.catalog_and_promote(dataset, file, version)
+            request, record = self.portolan_record(dataset, file, version)
+            with self.subTest(dataset=dataset):
+                self.assertEqual((record.spatial_status, record.feature_count), (status, features))
+                portolan_workflow._publish_catalog((record,), request, self.published)
+        database = next((self.tmp / "published").rglob("*.sqlite"))
+        import sqlite3
+
+        with sqlite3.connect(database) as connection:
+            versions = dict(connection.execute("SELECT version_path, spatial_status FROM versions"))
+            slugs = {row[0] for row in connection.execute("SELECT storage_slug FROM asset_locations")}
+        self.assertEqual(len(versions), 4)
+        self.assertEqual(versions[f"{COLLECTION}/census-boundaries/counties/{OUTPUT_VERSION}"], "spatial")
+        self.assertIn("gcp-future-risk-index-results", slugs)
+        _request, census = self.portolan_record("census-boundaries", "counties", OUTPUT_VERSION)
+        self.assertEqual(census.geometry_column, "geometry")
+        self.assertIsNotNone(census.crs84_bbox)
 
 
 if __name__ == "__main__":
